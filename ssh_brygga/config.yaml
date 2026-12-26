@@ -1,0 +1,16 @@
+name: SSH-brygga
+version: "0.1.0"
+slug: ssh_brygga
+description: MCP-brygga till SSH med rättigheter per AI-klient och enhet
+arch:
+  - amd64
+  - aarch64
+init: true
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:console-network
+panel_admin: true
+ports:
+  8722/tcp: 8722
+ports_description:
+  8722/tcp: MCP-anslutning för AI-klienter
