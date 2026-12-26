@@ -69,6 +69,35 @@ def allowed(dev, level):
     return out
 
 
+def install_key(name, dev, password):
+    """Lägger in bryggans publika nyckel med ett engångslösenord. Lösenordet sparas eller loggas inte."""
+    with open(path("id_ed25519.pub")) as f:
+        key = f.read().strip()
+    remote = (f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && {{ grep -qF '{key}' ~/.ssh/authorized_keys 2>/dev/null"
+              f" || printf '\\n%s\\n' '{key}' >> ~/.ssh/authorized_keys; }} && chmod 600 ~/.ssh/authorized_keys")
+    args = ["ssh", "-F", "/dev/null", "-p", str(dev["port"]), "-o", "ConnectTimeout=10",
+            "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + path("hosts", name),
+            "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive",
+            "-o", "NumberOfPasswordPrompts=1"]
+    if dev.get("legacy"):
+        args += ["-o", "HostKeyAlgorithms=+ssh-rsa"]
+    args += ["-l", dev["user"], "--", dev["host"], remote]
+    env = {**os.environ, "SSH_ASKPASS": os.environ.get("ASKPASS", "/askpass"),
+           "SSH_ASKPASS_REQUIRE": "force", "BRYGGA_PW": password}
+    try:
+        r = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, errors="replace", timeout=40)
+    except subprocess.TimeoutExpired:
+        return "Inget svar från enheten."
+    if r.returncode:
+        return "Nyckeln lades inte in: " + r.stderr.strip()[-300:]
+    code, output = run_ssh(name, dev, "echo ok")
+    audit(klient="ui", enhet=name, verktyg="install_key", resultat=code)
+    if code:
+        return "Nyckeln är inlagd, men inloggning med den misslyckades: " + output.strip()[-300:]
+    return "Klart. Bryggan loggar nu in med nyckel."
+
+
 def run_ssh(name, dev, command):
     args = ["ssh", "-F", "/dev/null", "-i", path("id_ed25519"), "-p", str(dev["port"]),
             "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10",
@@ -177,7 +206,7 @@ class Mcp(Base):
         if method == "initialize":
             res["result"] = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                              "capabilities": {"tools": {}},
-                             "serverInfo": {"name": "ssh-brygga", "version": "0.2.0"}}
+                             "serverInfo": {"name": "ssh-brygga", "version": "0.3.0"}}
         elif method == "ping":
             res["result"] = {}
         elif method == "tools/list":
@@ -247,6 +276,10 @@ def page(message="", extra=""):
         out.append(f"<details{'' if trusted else ' open'}><summary>{'✅' if trusted else '⚠️'} {esc(d)}</summary>"
                    f"<p class=muted>{esc(dev['user'])}@{esc(dev['host'])}:{dev['port']}</p>"
                    + ("" if trusted else form("scan", "<button>Hämta värdnyckel</button>", device=d))
+                   + ("<details><summary>Lägg in SSH-nyckeln</summary>" + form(
+                       "installkey", "<p class=muted>Lösenordet används en gång och sparas inte. Fungerar på Linux, inte Windows.</p>"
+                       "<input type=password name=password placeholder='Enhetens SSH-lösenord' required autocomplete=off>"
+                       "<button>Lägg in nyckeln</button>", device=d) + "</details>" if trusted else "")
                    + "<details><summary>Kommandon</summary>"
                    + form("cmds", "<p class=muted>Ett per rad: namn = kommando</p>"
                                   f"<label>Läsa<textarea name=read rows=4>{esc(dev['read'])}</textarea></label>"
@@ -290,6 +323,12 @@ def page(message="", extra=""):
 
 def action(name, f):
     """Utför en ändring från gränssnittet och returnerar ett meddelande."""
+    if name == "installkey":
+        d, pw = f.get("device", ""), f.get("password", "")
+        dev = load()["devices"].get(d)
+        if not (dev and pw and os.path.exists(path("hosts", d))):
+            return "Godkänn värdnyckeln och ange lösenordet först."
+        return install_key(d, dev, pw)
     with LOCK:
         cfg = load()
         devices, clients = cfg["devices"], cfg["clients"]
