@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
-"""SSH-brygga: MCP-server med rattigheter per klient och enhet. Bara standardbiblioteket."""
+"""SSH Bridge: MCP server with permissions per client and device. Standard library only."""
 import hashlib, html, json, os, re, secrets, subprocess, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 DATA = os.environ.get("DATA_DIR", "/data")
 INGRESS_IP = os.environ.get("INGRESS_IP", "172.30.32.2")
 MCP_PORT = int(os.environ.get("MCP_PORT", "8722"))
 UI_PORT = int(os.environ.get("UI_PORT", "8099"))
-LEVELS = ["ingen", "läsa", "styra", "full (fråga först)", "full (utan fråga)"]
-APPROVAL_TTL = 600  # sekunder
+LEVELS = ["none", "read", "control", "full (ask first)", "full (no asking)"]
+APPROVAL_TTL = 600  # seconds
+TABS = (("devices", "Devices"), ("access", "Access"), ("log", "Log"), ("setup", "Setup"))
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
 HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}")
 USER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._\\-]{0,63}")
 LOCK = threading.RLock()
-# (läskommandon, styrkommandon) som förslag för nya enheter
+# (read commands, control commands) suggested for new devices
 PRESETS = {
     "linux": ("status = uptime; df -h; free -h", ""),
-    "windows": ("status = systeminfo\ndiskar = powershell -NoProfile -Command Get-PSDrive", ""),
+    "windows": ("status = systeminfo\ndisks = powershell -NoProfile -Command Get-PSDrive", ""),
     "unifi": ("status = uptime; df -h", ""),
     "webos": ("status = uptime; df -h", ""),
-    "annan": ("status = uptime", ""),
+    "other": ("status = uptime", ""),
 }
 
 
@@ -48,23 +49,23 @@ def digest(token):
 
 def audit(**entry):
     with LOCK, open(path("audit.jsonl"), "a") as f:
-        f.write(json.dumps({"tid": time.strftime("%F %T"), **entry}, ensure_ascii=False) + "\n")
+        f.write(json.dumps({"time": time.strftime("%F %T"), **entry}, ensure_ascii=False) + "\n")
 
 
 def pending():
-    """Förfrågningar om godkännande som inte har gått ut."""
+    """Approval requests that have not expired."""
     try:
-        with open(path("pending.json")) as f:
+        with open(path("approvals.json")) as f:
             items = json.load(f)
     except FileNotFoundError:
         return {}
-    return {i: r for i, r in items.items() if time.time() - r["tid"] < APPROVAL_TTL}
+    return {i: r for i, r in items.items() if time.time() - r["time"] < APPROVAL_TTL}
 
 
 def save_pending(items):
-    with open(path("pending.tmp"), "w") as f:
+    with open(path("approvals.tmp"), "w") as f:
         json.dump(items, f)
-    os.replace(path("pending.tmp"), path("pending.json"))
+    os.replace(path("approvals.tmp"), path("approvals.json"))
 
 
 def drop_pending(**match):
@@ -72,30 +73,30 @@ def drop_pending(**match):
 
 
 def approval(client, device, command):
-    """None om kommandot är godkänt (gäller en gång), annars svaret till AI:n."""
+    """None if the command is approved (valid once), otherwise the answer to the AI."""
     if len(command) > 2000 or any(not c.isprintable() and c not in "\n\t" for c in command):
-        return "Nekad: för långt kommando eller dolda tecken."
+        return "Denied: command too long or contains hidden characters."
     with LOCK:
         items = pending()
         wanted = (client, device, command)
-        i = next((i for i, r in items.items() if (r["klient"], r["enhet"], r["kommando"]) == wanted), None)
-        if i and items[i]["godkänd"]:
+        i = next((i for i, r in items.items() if (r["client"], r["device"], r["command"]) == wanted), None)
+        if i and items[i]["approved"]:
             del items[i]
             save_pending(items)
             return None
         if not i:
-            if sum(r["klient"] == client for r in items.values()) >= 5:
-                return "Nekad: för många förfrågningar väntar redan."
-            items[secrets.token_hex(8)] = {"klient": client, "enhet": device, "kommando": command,
-                                           "tid": time.time(), "godkänd": False}
+            if sum(r["client"] == client for r in items.values()) >= 5:
+                return "Denied: too many requests are already waiting."
+            items[secrets.token_hex(8)] = {"client": client, "device": device, "command": command,
+                                           "time": time.time(), "approved": False}
             save_pending(items)
-            audit(klient=client, enhet=device, kommando=command, resultat="väntar på godkännande")
-    return ("Väntar på godkännande. Be användaren godkänna i SSH-bryggans gränssnitt och anropa sedan "
-            "run_shell igen med exakt samma kommando, inom 10 minuter.")
+            audit(client=client, device=device, command=command, result="waiting for approval")
+    return ("Waiting for approval. Ask the user to approve it in the SSH Bridge interface, then call "
+            "run_shell again with exactly the same command within 10 minutes.")
 
 
 def commands(text):
-    """Rader på formen 'namn = kommando'."""
+    """Lines of the form 'name = command'."""
     out = {}
     for line in text.splitlines():
         name, sep, cmd = line.partition("=")
@@ -114,7 +115,7 @@ def allowed(dev, level):
 
 
 def install_key(name, dev, password):
-    """Lägger in bryggans publika nyckel med ett engångslösenord. Lösenordet sparas eller loggas inte."""
+    """Adds the bridge public key using a one-time password. The password is never stored or logged."""
     with open(path("id_ed25519.pub")) as f:
         key = f.read().strip()
     remote = (f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && {{ grep -qF '{key}' ~/.ssh/authorized_keys 2>/dev/null"
@@ -132,14 +133,14 @@ def install_key(name, dev, password):
         r = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                            text=True, errors="replace", timeout=40)
     except subprocess.TimeoutExpired:
-        return "Inget svar från enheten."
+        return "No response from the device."
     if r.returncode:
-        return "Nyckeln lades inte in: " + r.stderr.strip()[-300:]
+        return "The key was not installed: " + r.stderr.strip()[-300:]
     code, output = run_ssh(name, dev, "echo ok")
-    audit(klient="ui", enhet=name, verktyg="install_key", resultat=code)
+    audit(client="ui", device=name, tool="install_key", result=code)
     if code:
-        return "Nyckeln är inlagd, men inloggning med den misslyckades: " + output.strip()[-300:]
-    return "Klart. Bryggan loggar nu in med nyckel."
+        return "Key installed, but logging in with it failed: " + output.strip()[-300:]
+    return "Done. The bridge now logs in with its key."
 
 
 def run_ssh(name, dev, command):
@@ -160,23 +161,23 @@ def run_ssh(name, dev, command):
 
 
 TOOLS = [
-    {"name": "list_devices", "description": "Enheter du har tillgång till, din nivå och namngivna kommandon.",
+    {"name": "list_devices", "description": "Devices you can access, your level and the named commands.",
      "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "run_named", "description": "Kör ett namngivet kommando på en enhet.",
+    {"name": "run_named", "description": "Run a named command on a device.",
      "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "name": {"type": "string"}},
                      "required": ["device", "name"]}},
-    {"name": "run_shell", "description": "Kör valfritt kommando. Kräver nivån full. Kan kräva att användaren godkänner först; anropa då igen med samma kommando.",
+    {"name": "run_shell", "description": "Run any command. Requires a full level. May need user approval first; if so, call again with the same command.",
      "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "command": {"type": "string"}},
                      "required": ["device", "command"]}},
 ]
 
 
 def call_tool(client, tool, args):
-    """Returnerar (text, fel). Läser konfigurationen på nytt så att ändringar slår direkt."""
+    """Returns (text, is_error). Reloads the configuration so that changes apply at once."""
     cfg = load()
     perms = cfg["clients"].get(client, {}).get("perms", {})
     if tool == "list_devices":
-        return json.dumps({n: {"nivå": LEVELS[perms[n]], "kommandon": list(allowed(d, perms[n]))}
+        return json.dumps({n: {"level": LEVELS[perms[n]], "commands": list(allowed(d, perms[n]))}
                            for n, d in cfg["devices"].items() if perms.get(n)}, ensure_ascii=False), False
     device = str(args.get("device", ""))
     dev, level = cfg["devices"].get(device), perms.get(device, 0)
@@ -186,22 +187,22 @@ def call_tool(client, tool, args):
     elif dev and level >= 3 and tool == "run_shell":
         command = str(args.get("command", "")) or None
     if command is None:
-        audit(klient=client, enhet=device, verktyg=tool, resultat="nekad",
-              begärt=str(args.get("name") or args.get("command") or "")[:500])
-        return "Nekad: saknar rättighet, eller så finns inte enheten/kommandot.", True
+        audit(client=client, device=device, tool=tool, result="denied",
+              requested=str(args.get("name") or args.get("command") or "")[:500])
+        return "Denied: no permission, or the device/command does not exist.", True
     if tool == "run_shell" and level < 4:
         answer = approval(client, device, command)
         if answer:
             return answer, True
     code, output = run_ssh(device, dev, command)
-    audit(klient=client, enhet=device, verktyg=tool, kommando=command[:500], resultat=code)
+    audit(client=client, device=device, tool=tool, command=command[:500], result=code)
     return f"exit: {code}\n{output}", code != 0
 
 
 class Base(BaseHTTPRequestHandler):
     timeout = 90
 
-    def log_message(self, *a):  # sökvägen kan innehålla en token
+    def log_message(self, *a):  # the path may contain a token
         pass
 
     def reply(self, status, body=b"", ctype="text/plain; charset=utf-8", headers=()):
@@ -216,7 +217,7 @@ class Base(BaseHTTPRequestHandler):
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
         if not 0 <= n <= 100_000:
-            raise ValueError("för stor förfrågan")
+            raise ValueError("request too large")
         return self.rfile.read(n).decode()
 
 
@@ -236,13 +237,13 @@ class Mcp(Base):
         self.reply(405)
 
     def do_POST(self):
-        if self.headers.get("Origin"):  # inga anrop direkt från webbläsare
+        if self.headers.get("Origin"):  # no direct calls from browsers
             return self.reply(403)
         client = self.client()
         if not client:
             return self.reply(401)
         if not load()["enabled"]:
-            return self.reply(503, b"Bryggan ar avstangd")
+            return self.reply(503, b"The bridge is turned off")
         try:
             msg = json.loads(self.body())
             method, mid, params = msg["method"], msg.get("id"), msg.get("params") or {}
@@ -254,7 +255,7 @@ class Mcp(Base):
         if method == "initialize":
             res["result"] = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                              "capabilities": {"tools": {}},
-                             "serverInfo": {"name": "ssh-brygga", "version": "0.4.0"}}
+                             "serverInfo": {"name": "ssh-bridge", "version": "0.5.0"}}
         elif method == "ping":
             res["result"] = {}
         elif method == "tools/list":
@@ -263,7 +264,7 @@ class Mcp(Base):
             text, err = call_tool(client, params.get("name"), params.get("arguments") or {})
             res["result"] = {"content": [{"type": "text", "text": text}], "isError": err}
         else:
-            res["error"] = {"code": -32601, "message": "Okänd metod"}
+            res["error"] = {"code": -32601, "message": "Unknown method"}
         self.reply(200, json.dumps(res).encode(), "application/json")
 
 
@@ -277,14 +278,19 @@ def form(action, inner, **hidden):
 
 
 CSS = """
-:root{--bg:#f4f5f7;--card:#fff;--text:#1c1c1e;--muted:#5f6368;--line:#d9dce1;--accent:#0277bd;--danger:#c62828}
-@media(prefers-color-scheme:dark){:root{--bg:#111315;--card:#1d1f23;--text:#eceef1;--muted:#a6abb3;--line:#383c43;--accent:#29a3e8;--danger:#ff6b6b}}
+:root{--bg:#f4f5f7;--card:#fff;--text:#1c1c1e;--muted:#5f6368;--line:#d9dce1;--accent:#0277bd;--danger:#c62828;--ok:#2e7d32}
+@media(prefers-color-scheme:dark){:root{--bg:#111315;--card:#1d1f23;--text:#eceef1;--muted:#a6abb3;--line:#383c43;--accent:#29a3e8;--danger:#ff6b6b;--ok:#6fcf73}}
 :root{color-scheme:light dark}
 *{box-sizing:border-box}
 body{margin:0 auto;max-width:640px;padding:12px;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,sans-serif}
-h2{font-size:1.05rem;margin:24px 0 8px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header form,header button{width:auto}
+nav{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin:12px 0;border-bottom:1px solid var(--line)}
+nav a{padding:10px 0;text-align:center;color:var(--muted);text-decoration:none;font-weight:600;border-bottom:3px solid transparent}
+nav a.on{color:var(--accent);border-color:var(--accent)}
+h2{font-size:1.05rem;margin:0}
 .card,details{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:10px 0}
-details details{margin:10px 0 0;padding:10px}
+details details{background:none;border:0;border-top:1px solid var(--line);border-radius:0;margin:8px 0 0;padding:10px 0 0}
 summary{cursor:pointer;font-weight:600}
 input,select,textarea,button{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;width:100%;margin:4px 0}
 input[type=checkbox]{width:auto;margin-right:8px}
@@ -292,72 +298,62 @@ button{background:var(--accent);border-color:var(--accent);color:#fff;font-weigh
 button.quiet{background:transparent;color:var(--danger);border-color:var(--line)}
 .row{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .row select{width:65%}
-.muted{color:var(--muted);font-size:.9rem}
+.muted{color:var(--muted);font-size:.9rem;font-weight:400}
+.ok{color:var(--ok)}.bad{color:var(--danger)}
 .note{border-color:var(--accent);overflow-wrap:anywhere}
 pre,textarea{font-family:monospace;font-size:.85rem}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}
 """
 
 
-def danger(action, label, **hidden):
-    return form(action, f"<button class=quiet>{label}</button>", **hidden)
+def button(action, tab, label, quiet=False, **hidden):
+    return form(f"{action}?tab={tab}", f"<button{' class=quiet' if quiet else ''}>{label}</button>", **hidden)
 
 
-def page(message="", extra=""):
-    cfg = load()
-    with open(path("id_ed25519.pub")) as f:
-        pub = f.read().strip()
-    on = cfg["enabled"]
-    out = ["<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>",
-           f"<style>{CSS}</style>"]
-    if message:
-        out.append(f"<div class='card note'>{esc(message)}</div>")
-    out.append(extra)
-    for i, r in pending().items():
-        if not r["godkänd"]:
-            out.append(f"<div class='card note'><b>{esc(r['klient'])} vill köra på {esc(r['enhet'])}:</b>"
-                       f"<pre>{esc(r['kommando'])}</pre>" + form("approve", "<button>Godkänn en gång</button>", id=i)
-                       + danger("reject", "Neka", id=i) + "</div>")
-    out.append(f"<div class=card><b>{'🟢 Bryggan är på' if on else '🔴 Bryggan är avstängd'}</b>"
-               + form("toggle", f"<button{' class=quiet' if on else ''}>{'Stäng av' if on else 'Slå på'}</button>") + "<a href='./'>Uppdatera sidan</a></div>")
-
-    out.append("<h2>Enheter</h2>")
+def devices_tab(cfg):
+    out = []
     if not cfg["devices"]:
-        out.append("<p class=muted>Inga enheter än.</p>")
+        out.append("<p class=muted>No devices yet. Add your first one below.</p>")
     for d, dev in cfg["devices"].items():
         trusted = os.path.exists(path("hosts", d))
-        out.append(f"<details{'' if trusted else ' open'}><summary>{'✅' if trusted else '⚠️'} {esc(d)}</summary>"
-                   f"<p class=muted>{esc(dev['user'])}@{esc(dev['host'])}:{dev['port']}</p>"
-                   + ("" if trusted else form("scan", "<button>Hämta värdnyckel</button>", device=d))
-                   + ("<details><summary>Lägg in SSH-nyckeln</summary>" + form(
-                       "installkey", "<p class=muted>Lösenordet används en gång och sparas inte. Fungerar på Linux, inte Windows.</p>"
-                       "<input type=password name=password placeholder='Enhetens SSH-lösenord' required autocomplete=off>"
-                       "<button>Lägg in nyckeln</button>", device=d) + "</details>" if trusted else "")
-                   + "<details><summary>Redigera</summary>" + form(
-                       "editdevice", f"<label>IP eller värdnamn<input name=host value='{esc(dev['host'])}' required></label>"
-                       f"<label>SSH-användare<input name=user value='{esc(dev['user'])}' required></label>"
-                       f"<label>Port<input name=port type=number value={int(dev['port'])}></label>"
-                       f"<label><input type=checkbox name=legacy{' checked' if dev.get('legacy') else ''}>Äldre SSH (ssh-rsa)</label>"
-                       "<p class=muted>Ändrad adress eller port kräver ny värdnyckel.</p><button>Spara enhet</button>",
-                       device=d) + "</details>"
-                   + "<details><summary>Kommandon</summary>"
-                   + form("cmds", "<p class=muted>Ett per rad: namn = kommando</p>"
-                                  f"<label>Läsa<textarea name=read rows=4>{esc(dev['read'])}</textarea></label>"
-                                  f"<label>Styra<textarea name=control rows=4>{esc(dev['control'])}</textarea></label>"
-                                  "<button>Spara kommandon</button>", device=d)
-                   + "</details>" + danger("deldevice", "Ta bort enhet", device=d) + "</details>")
+        state = "<span class=ok>Host key trusted</span>" if trusted else "<span class=bad>Host key needed</span>"
+        body = f"<p class=muted>{esc(dev['user'])}@{esc(dev['host'])}:{dev['port']} · {state}</p>"
+        if not trusted:
+            body += button("scan", "devices", "Get host key", device=d)
+        else:
+            body += "<details><summary>Install SSH key</summary>" + form(
+                "installkey?tab=devices", "<p class=muted>The password is used once and not stored. Linux only, not Windows.</p>"
+                "<input type=password name=password placeholder='SSH password of the device' required autocomplete=off>"
+                "<button>Install key</button>", device=d) + "</details>"
+        body += "<details><summary>Commands</summary>" + form(
+            "cmds?tab=devices", "<p class=muted>One per line: name = command</p>"
+            f"<label>Read<textarea name=read rows=4>{esc(dev['read'])}</textarea></label>"
+            f"<label>Control<textarea name=control rows=4>{esc(dev['control'])}</textarea></label>"
+            "<button>Save commands</button>", device=d) + "</details>"
+        body += "<details><summary>Edit or remove</summary>" + form(
+            "editdevice?tab=devices",
+            f"<label>IP or hostname<input name=host value='{esc(dev['host'])}' required></label>"
+            f"<label>SSH user<input name=user value='{esc(dev['user'])}' required></label>"
+            f"<label>Port<input name=port type=number value={int(dev['port'])}></label>"
+            f"<label><input type=checkbox name=legacy{' checked' if dev.get('legacy') else ''}>Legacy SSH (ssh-rsa)</label>"
+            "<p class=muted>A new address or port requires a new host key.</p><button>Save device</button>",
+            device=d) + button("deldevice", "devices", "Remove device", True, device=d) + "</details>"
+        out.append(f"<details{'' if trusted else ' open'}><summary>{esc(d)}</summary>{body}</details>")
     opts = "".join(f"<option>{p}</option>" for p in PRESETS)
-    out.append("<details><summary>＋ Ny enhet</summary>" + form(
-        "adddevice", "<input name=name placeholder='Namn, t.ex. nas' required autocapitalize=none>"
-        "<input name=host placeholder='IP eller värdnamn' required autocapitalize=none>"
-        "<input name=user placeholder='SSH-användare' required autocapitalize=none>"
-        f"<label>Port<input name=port type=number value=22></label><label>Typ<select name=preset>{opts}</select></label>"
-        "<label><input type=checkbox name=legacy>Äldre SSH (ssh-rsa)</label>"
-        "<button>Lägg till enhet</button>") + "</details>")
-    out.append("<details><summary>Publik SSH-nyckel</summary><p class=muted>Lägg in på varje enhet. Tryck i rutan för att markera allt.</p>"
-               f"<textarea readonly rows=4 onclick='this.select()'>{esc(pub)}</textarea></details>")
+    out.append("<details><summary>＋ Add device</summary>" + form(
+        "adddevice?tab=devices", "<input name=name placeholder='Name, e.g. nas' required autocapitalize=none>"
+        "<input name=host placeholder='IP or hostname' required autocapitalize=none>"
+        "<input name=user placeholder='SSH user' required autocapitalize=none>"
+        f"<label>Port<input name=port type=number value=22></label><label>Type<select name=preset>{opts}</select></label>"
+        "<label><input type=checkbox name=legacy>Legacy SSH (ssh-rsa)</label><button>Add device</button>") + "</details>")
+    return "".join(out)
 
-    out.append("<h2>AI-klienter och rättigheter</h2>")
+
+def access_tab(cfg):
+    out = ["<p class=muted><b>read</b>: read commands. <b>control</b>: also control commands. "
+           "<b>full</b>: any command, with or without your approval.</p>"]
+    if not cfg["clients"]:
+        out.append("<p class=muted>No AI clients yet.</p>")
     for c, cl in cfg["clients"].items():
         rows = ""
         for d in cfg["devices"]:
@@ -365,77 +361,126 @@ def page(message="", extra=""):
             choices = "".join(f"<option value={i}{' selected' if i == cur else ''}>{l}</option>"
                               for i, l in enumerate(LEVELS))
             rows += f'<label class=row><span>{esc(d)}</span><select name="p_{esc(d)}">{choices}</select></label>'
-        out.append(f"<details open><summary>{esc(c)}</summary>"
-                   + (form("perms", rows + "<button>Spara rättigheter</button>", client=c) if rows
-                      else "<p class=muted>Lägg till en enhet först.</p>")
-                   + form("newtoken", "<button class=quiet>Ny token (den gamla slutar gälla)</button>", client=c)
-                   + danger("delclient", "Ta bort klient", client=c) + "</details>")
-    out.append("<details><summary>＋ Ny klient</summary>" + form(
-        "addclient", "<input name=name placeholder='t.ex. claude eller lokal' required autocapitalize=none>"
-                     "<button>Lägg till klient</button>") + "</details>")
+        out.append(f"<div class=card><h2>{esc(c)}</h2>"
+                   + (form("perms?tab=access", rows + "<button>Save permissions</button>", client=c) if rows
+                      else "<p class=muted>Add a device first.</p>")
+                   + "<details><summary>Token and removal</summary>"
+                   + button("newtoken", "access", "New token (the old one stops working)", True, client=c)
+                   + button("delclient", "access", "Remove client", True, client=c) + "</details></div>")
+    out.append("<details><summary>＋ Add AI client</summary>" + form(
+        "addclient?tab=access", "<input name=name placeholder='e.g. claude or local' required autocapitalize=none>"
+        "<button>Add client</button>") + "</details>")
+    return "".join(out)
 
-    log = ""
+
+def log_tab(cfg):
+    lines = []
     if os.path.exists(path("audit.jsonl")):
         with open(path("audit.jsonl")) as f:
-            log = "".join(reversed(f.readlines()[-30:]))
-    out.append(f"<h2>Logg</h2><div class=card><pre>{esc(log) or 'Inget än.'}</pre></div>")
+            lines = f.readlines()[-50:]
+    old = {"tid": "time", "klient": "client", "enhet": "device", "kommando": "command",
+           "resultat": "result", "verktyg": "tool", "begärt": "requested"}
+    out = []
+    for line in reversed(lines):
+        try:
+            e = {old.get(k, k): v for k, v in json.loads(line).items()}
+        except ValueError:
+            continue
+        result = e.get("result", "")
+        kind = "ok" if result == 0 else "muted" if "approv" in str(result) or "godk" in str(result) else "bad"
+        label = "ok" if result == 0 else f"exit {result}" if isinstance(result, int) else result
+        out.append(f"<div class=card><div class=row><b>{esc(e.get('client', ''))} → {esc(e.get('device', ''))}</b>"
+                   f"<span class={kind}>{esc(label)}</span></div><span class=muted>{esc(e.get('time', ''))}</span>"
+                   f"<pre>{esc(e.get('command') or e.get('requested') or e.get('tool', ''))}</pre></div>")
+    return "".join(out) or "<p class=muted>Nothing yet.</p>"
+
+
+def setup_tab(cfg):
+    with open(path("id_ed25519.pub")) as f:
+        pub = f.read().strip()
+    return ("<div class=card><h2>Public SSH key</h2><p class=muted>Add it to every device. Tap the box to select all.</p>"
+            f"<textarea readonly rows=4 onclick='this.select()'>{esc(pub)}</textarea></div>"
+            f"<div class=card><h2>Connect an AI client</h2><p class=muted>Add a client under Access, then use:</p>"
+            f"<pre>http://&lt;home-assistant-ip&gt;:{MCP_PORT}/c/&lt;token&gt;/mcp</pre>"
+            "<p class=muted>Or /mcp with the header Authorization: Bearer &lt;token&gt;. LAN only, do not expose it to the internet.</p></div>")
+
+
+def page(message="", extra="", tab="devices"):
+    cfg = load()
+    views = {"devices": devices_tab, "access": access_tab, "log": log_tab, "setup": setup_tab}
+    tab = tab if tab in views else "devices"
+    on = cfg["enabled"]
+    out = ["<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>",
+           f"<style>{CSS}</style>",
+           f"<header><h2>{'🟢 Bridge is on' if on else '🔴 Bridge is off'}</h2>"
+           + button("toggle", tab, "Turn off" if on else "Turn on", on) + "</header>"]
+    if message:
+        out.append(f"<div class='card note'>{esc(message)}</div>")
+    out.append(extra)
+    for i, r in pending().items():
+        if not r["approved"]:
+            out.append(f"<div class='card note'><b>{esc(r['client'])} wants to run on {esc(r['device'])}:</b>"
+                       f"<pre>{esc(r['command'])}</pre>" + button("approve", tab, "Approve once", id=i)
+                       + button("reject", tab, "Reject", True, id=i) + "</div>")
+    links = "".join(f"<a href='./?tab={k}'{' class=on' if k == tab else ''}>{v}</a>" for k, v in TABS)
+    out.append(f"<nav>{links}</nav>{views[tab](cfg)}<p><a class=muted href='./?tab={tab}'>Refresh page</a></p>")
     return "".join(out)
 
 
 def action(name, f):
-    """Utför en ändring från gränssnittet och returnerar ett meddelande."""
+    """Performs a change from the interface and returns a message."""
     if name == "installkey":
         d, pw = f.get("device", ""), f.get("password", "")
         dev = load()["devices"].get(d)
         if not (dev and pw and os.path.exists(path("hosts", d))):
-            return "Godkänn värdnyckeln och ange lösenordet först."
+            return "Trust the host key and enter the password first."
         return install_key(d, dev, pw)
     with LOCK:
         cfg = load()
         devices, clients = cfg["devices"], cfg["clients"]
         d, c = f.get("device", ""), f.get("client", "")
-        msg = "Sparat."
+        msg = "Saved."
         if name == "toggle":
             cfg["enabled"] = not cfg["enabled"]
         elif name == "addclient":
             n = f.get("name", "").strip()
             if not NAME.fullmatch(n) or n in clients:
-                return "Ogiltigt eller upptaget namn (a-z, 0-9, - och _)."
+                return "Invalid or taken name (a-z, 0-9, - and _)."
             token = secrets.token_urlsafe(32)
             clients[n] = {"hash": digest(token), "perms": {}}
-            msg = f"Token för {n}, visas bara nu: {token}  (URL: /c/{token}/mcp)"
+            msg = f"Token for {n}, shown only now: {token}  (URL: /c/{token}/mcp)"
         elif name == "delclient":
             clients.pop(c, None)
-            drop_pending(klient=c)
+            drop_pending(client=c)
         elif name == "newtoken" and c in clients:
             token = secrets.token_urlsafe(32)
             clients[c]["hash"] = digest(token)
-            drop_pending(klient=c)
-            msg = f"Ny token för {c}, visas bara nu: {token}  (URL: /c/{token}/mcp)"
+            drop_pending(client=c)
+            msg = f"New token for {c}, shown only now: {token}  (URL: /c/{token}/mcp)"
         elif name in ("approve", "reject"):
             items = pending()
             r = items.get(f.get("id", ""))
             if not r:
-                return "Förfrågan har gått ut eller är redan hanterad."
+                return "The request has expired or was already handled."
             if name == "approve":
-                r.update(godkänd=True, tid=time.time())
-                msg = "Godkänt. Be AI:n köra kommandot igen."
+                r.update(approved=True, time=time.time())
+                msg = "Approved. Ask the AI to run the command again."
             else:
                 del items[f["id"]]
-                msg = "Nekat."
+                msg = "Rejected."
             save_pending(items)
-            audit(klient=r["klient"], enhet=r["enhet"], kommando=r["kommando"],
-                  resultat="godkänd" if name == "approve" else "nekad av användaren")
+            audit(client=r["client"], device=r["device"], command=r["command"],
+                  result="approved" if name == "approve" else "rejected by user")
         elif name == "editdevice" and d in devices:
             host, user, port = (f.get(k, "").strip() for k in ("host", "user", "port"))
             if not (HOST.fullmatch(host) and USER.fullmatch(user) and port.isdigit() and 0 < int(port) < 65536):
-                return "Ogiltiga uppgifter."
+                return "Invalid details."
             if (host, int(port)) != (devices[d]["host"], devices[d]["port"]):
                 for file in (path("hosts", d), path("hosts", d + ".pending")):
                     if os.path.exists(file):
                         os.remove(file)
             devices[d].update(host=host, user=user, port=int(port), legacy="legacy" in f)
-            drop_pending(enhet=d)
+            drop_pending(device=d)
         elif name == "perms" and c in clients:
             clients[c]["perms"] = {n: int(f[f"p_{n}"]) for n in devices if f.get(f"p_{n}") in ("1", "2", "3", "4")}
         elif name == "adddevice":
@@ -443,16 +488,16 @@ def action(name, f):
             port = f.get("port", "22")
             if not (NAME.fullmatch(n) and HOST.fullmatch(host) and USER.fullmatch(user)
                     and port.isdigit() and 0 < int(port) < 65536) or n in devices:
-                return "Ogiltiga uppgifter eller upptaget namn."
-            read, control = PRESETS.get(f.get("preset"), PRESETS["annan"])
+                return "Invalid details or name already taken."
+            read, control = PRESETS.get(f.get("preset"), PRESETS["other"])
             devices[n] = {"host": host, "user": user, "port": int(port), "legacy": "legacy" in f,
                           "read": read, "control": control}
-            msg = "Enheten är tillagd. Inga klienter har åtkomst förrän du ger den."
+            msg = "Device added. No client has access until you grant it."
         elif name == "cmds" and d in devices:
             devices[d].update(read=f.get("read", ""), control=f.get("control", ""))
         elif name == "deldevice" and d in devices:
             del devices[d]
-            drop_pending(enhet=d)
+            drop_pending(device=d)
             for cl in clients.values():
                 cl["perms"].pop(d, None)
             if os.path.exists(path("hosts", d)):
@@ -463,7 +508,7 @@ def action(name, f):
                 key = subprocess.run(["ssh-keyscan", "-T", "10", "-p", str(dev["port"]), "--", dev["host"]],
                                      capture_output=True, text=True, timeout=40).stdout
                 if not key:
-                    return "Fick ingen värdnyckel. Är SSH påslaget på enheten?"
+                    return "No host key received. Is SSH enabled on the device?"
                 with open(path("hosts", d + ".pending"), "w") as out:
                     out.write(key)
                 prints = subprocess.run(["ssh-keygen", "-lf", path("hosts", d + ".pending")],
@@ -472,14 +517,14 @@ def action(name, f):
             if os.path.exists(path("hosts", d + ".pending")):
                 os.replace(path("hosts", d + ".pending"), path("hosts", d))
         else:
-            return "Okänd åtgärd."
+            return "Unknown action."
         save(cfg)
         return msg
 
 
 class Ui(Base):
     def guard(self):
-        if self.client_address[0] != INGRESS_IP:  # bara via Home Assistants ingress
+        if self.client_address[0] != INGRESS_IP:  # only through Home Assistant ingress
             self.reply(403)
             return False
         return True
@@ -488,10 +533,11 @@ class Ui(Base):
         extra = ""
         if isinstance(message, tuple):
             _, d, prints = message
-            extra = (f"<div class='card note'><b>Jämför fingeravtrycket med det på {esc(d)}:</b><pre>{esc(prints)}</pre>"
-                     + form("trust", "<button>Lita på nyckeln</button>", device=d) + "</div>")
+            extra = (f"<div class='card note'><b>Compare with the fingerprint on {esc(d)}:</b><pre>{esc(prints)}</pre>"
+                     + button("trust", "devices", "Trust this key", device=d) + "</div>")
             message = ""
-        self.reply(200, page(message, extra).encode(), "text/html; charset=utf-8", [("Cache-Control", "no-store")])
+        tab = parse_qs(urlsplit(self.path).query).get("tab", ["devices"])[0]
+        self.reply(200, page(message, extra, tab).encode(), "text/html; charset=utf-8", [("Cache-Control", "no-store")])
 
     def do_GET(self):
         if self.guard():
@@ -501,11 +547,11 @@ class Ui(Base):
         if not self.guard():
             return
         fields = {k: v[0] for k, v in parse_qs(self.body()).items()}
-        self.show(action(self.path.rsplit("/", 1)[-1], fields))
+        self.show(action(urlsplit(self.path).path.rsplit("/", 1)[-1], fields))
 
 
 def import_devices():
-    """Lägger till enheter från appens konfiguration. Ändrar aldrig befintliga och ger inga rättigheter."""
+    """Adds devices from the app options. Never changes existing ones and grants no permissions."""
     try:
         with open(path("options.json")) as f:
             wanted = json.load(f).get("devices", [])
@@ -518,7 +564,7 @@ def import_devices():
         fields = {k: str(d[k]) for k in ("name", "host", "user", "port", "preset") if k in d}
         if d.get("legacy"):
             fields["legacy"] = "on"
-        if "tillagd" in action("adddevice", fields):
+        if str(action("adddevice", fields)).startswith("Device added"):
             with LOCK:
                 cfg = load()
                 cfg.setdefault("imported", []).append(name)

@@ -1,7 +1,7 @@
-name: SSH-brygga
-version: "0.4.0"
+name: SSH Bridge
+version: "0.5.0"
 slug: ssh_brygga
-description: MCP-brygga till SSH med rättigheter per AI-klient och enhet
+description: MCP bridge to SSH with permissions per AI client and device
 arch:
   - amd64
   - aarch64
@@ -13,7 +13,7 @@ panel_admin: true
 ports:
   8722/tcp: 8722
 ports_description:
-  8722/tcp: MCP-anslutning för AI-klienter
+  8722/tcp: MCP connection for AI clients
 options:
   devices: []
 schema:
@@ -22,5 +22,5 @@ schema:
       host: str
       user: str
       port: port?
-      preset: list(linux|windows|unifi|webos|annan)?
+      preset: list(linux|windows|unifi|webos|other|annan)?
       legacy: bool?

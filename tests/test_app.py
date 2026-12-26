@@ -1,4 +1,4 @@
-"""Kör: python3 tests/test_app.py (använder låtsas-ssh, ingen riktig anslutning)."""
+"""Run: python3 tests/test_app.py (uses a fake ssh, no real connection)."""
 import os, re, sys, tempfile
 
 sys.dont_write_bytecode = True
@@ -21,22 +21,22 @@ shell = lambda cmd="id": app.call_tool("ai", "run_shell", {"device": "tv", "comm
 ident = lambda: next(iter(app.pending()))
 
 level(2)
-assert shell()[0].startswith("Nekad") and not app.pending()
+assert shell()[0].startswith("Denied") and not app.pending()
 level(3)
-assert shell()[0].startswith("Väntar") and shell()[0].startswith("Väntar") and len(app.pending()) == 1
-assert "vill köra på tv" in app.page()
+assert shell()[0].startswith("Waiting") and shell()[0].startswith("Waiting") and len(app.pending()) == 1
+assert "wants to run on tv" in app.page()
 app.action("approve", {"id": ident()})
-assert shell("id; rm x")[0].startswith("Väntar")  # annat kommando
+assert shell("id; rm x")[0].startswith("Waiting")  # different command
 assert shell() == ("exit: 0\nran\n", False)
-assert shell()[0].startswith("Väntar")  # gäller bara en gång
-app.action("approve", {"id": [i for i, r in app.pending().items() if r["kommando"] == "id"][0]})
+assert shell()[0].startswith("Waiting")  # valid only once
+app.action("approve", {"id": [i for i, r in app.pending().items() if r["command"] == "id"][0]})
 level(2)
-assert shell()[0].startswith("Nekad")  # sänkt nivå går före godkännande
+assert shell()[0].startswith("Denied")  # a lowered level beats an approval
 level(3)
 app.APPROVAL_TTL = 0
 assert not app.pending()
 app.APPROVAL_TTL = 600
-assert shell("a\u202eb")[0].startswith("Nekad")
+assert shell("a\u202eb")[0].startswith("Denied")
 level(4)
 assert shell("uname") == ("exit: 0\nran\n", False)
 
@@ -49,9 +49,12 @@ app.action("editdevice", {"device": "tv", "host": "192.0.2.1", "user": "v", "por
 assert os.path.exists(app.path("hosts", "tv"))
 app.action("editdevice", {"device": "tv", "host": "192.0.2.2", "user": "v", "port": "22"})
 assert not os.path.exists(app.path("hosts", "tv"))
-assert app.action("editdevice", {"device": "tv", "host": "-x", "user": "v", "port": "22"}).startswith("Ogiltiga")
+assert app.action("editdevice", {"device": "tv", "host": "-x", "user": "v", "port": "22"}).startswith("Invalid")
 level(3)
 shell("uptime")
-if os.environ.get("SHOT"):
-    open(os.environ["SHOT"], "w").write(app.page())
-print("alla tester godkända")
+for tab, _ in app.TABS:
+    assert f"href='./?tab={tab}' class=on" in app.page(tab=tab)
+    open(f"{os.environ.get('SHOTS', tmp)}/{tab}.html", "w").write(app.page(tab=tab))
+open(app.path("audit.jsonl"), "a").write('{"tid": "x", "klient": "gammal", "resultat": "nekad"}\n')
+assert "gammal" in app.page(tab="log")
+print("all tests passed")

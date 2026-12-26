@@ -1,33 +1,34 @@
-# SSH-brygga 0.1 (prototyp)
+# SSH Bridge 0.5 (prototype)
 
-## Installera
-1. Inställningar → Appar → Installera app → ⋮ → Repositories. Lägg till adressen till detta GitHub-repo.
-2. Installera **SSH-brygga** och starta.
-3. Öppna gränssnittet.
+An MCP server that gives AI clients SSH access to devices, with permissions per client and device.
 
-Ny version: höj `version` i `ssh_brygga/config.yaml`, så erbjuder HA en uppdatering.
+## Install
+1. Settings → Apps → Install app → ⋮ → Repositories. Add the address of this GitHub repository.
+2. Install **SSH Bridge**, start it and open the web interface.
 
-## Kom igång
-1. Lägg till en enhet och lägg in bryggans publika nyckel i enhetens `authorized_keys`.
-2. Hämta värdnyckeln, jämför fingeravtrycket och godkänn.
-3. Lägg till en klient och spara token (visas bara en gång).
-4. Välj nivå per enhet.
+To publish a new version, raise `version` in `ssh_brygga/config.yaml`.
 
-## Nivåer
-- **ingen**: enheten syns inte för klienten.
-- **läsa**: endast kommandona under "Läsa".
-- **styra**: även kommandona under "Styra".
-- **full (fråga först)**: valfritt kommando, efter att du godkänt det i gränssnittet. Godkännandet gäller en gång, för exakt samma kommando, i 10 minuter.
-- **full (utan fråga)**: valfritt kommando direkt.
+## Get started
+1. **Devices:** add a device, get and trust its host key, then install the SSH key.
+2. **Access:** add a client, save the token (shown once) and pick a level per device.
 
-Kommandona är fasta strängar utan argument från AI:n. "Läsa" är bara så säkert som det du själv lägger dit.
+## Levels
+- **none**: the device is hidden from the client.
+- **read**: only the commands listed under Read.
+- **control**: also the commands under Control.
+- **full (ask first)**: any command, after you approve it. An approval works once, for exactly that command, for 10 minutes.
+- **full (no asking)**: any command at once.
 
-## Anslut
-- Med header: `http://<ha-ip>:8722/mcp` och `Authorization: Bearer <token>`
-- Utan header: `http://<ha-ip>:8722/c/<token>/mcp`
+Named commands are fixed strings without arguments from the AI. "Read" is only as safe as what you put there.
 
-## Begränsningar
-- Ingen OAuth och ingen TLS. Använd bara på LAN tills HTTPS finns framför. Öppna inte porten i routern.
-- Godkännande gäller bara fria kommandon, inte de namngivna.
-- Windows, UniFi, webOS och iPad är inte testade.
-- Ge aldrig en klient nivån full på Home Assistant-värden eller en enhet som kan ändra bryggans data.
+## Connect
+- With a header: `http://<ha-ip>:8722/mcp` and `Authorization: Bearer <token>`
+- Without a header: `http://<ha-ip>:8722/c/<token>/mcp`
+
+## Limitations
+- No OAuth and no TLS. LAN only. Do not open the port in your router.
+- Approval applies to free commands only, not named ones.
+- Do not give a client full access to the Home Assistant host or a device that can change the bridge data.
+
+## Tests
+`python3 tests/test_app.py`
