@@ -1,4 +1,4 @@
-# SSH Bridge 0.5 (prototype)
+# SSH Bridge 0.6 (prototype)
 
 An MCP server that gives AI clients SSH access to devices, with permissions per client and device.
 
@@ -18,6 +18,8 @@ To publish a new version, raise `version` in `ssh_brygga/config.yaml`.
 - **control**: also the commands under Control.
 - **full (ask first)**: any command, after you approve it. An approval works once, for exactly that command, for 10 minutes.
 - **full (no asking)**: any command at once.
+
+**Setup mode** (under Access) temporarily gives a client full access without approval, on one or all devices, for 1, 8 or 24 hours or until stopped. Commands may then run for 10 minutes.
 
 Named commands are fixed strings without arguments from the AI. "Read" is only as safe as what you put there.
 

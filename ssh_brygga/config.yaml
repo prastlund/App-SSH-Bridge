@@ -1,5 +1,5 @@
 name: SSH Bridge
-version: "0.5.0"
+version: "0.6.0"
 slug: ssh_brygga
 description: MCP bridge to SSH with permissions per AI client and device
 arch:

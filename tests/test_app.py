@@ -52,6 +52,25 @@ assert not os.path.exists(app.path("hosts", "tv"))
 assert app.action("editdevice", {"device": "tv", "host": "-x", "user": "v", "port": "22"}).startswith("Invalid")
 level(3)
 shell("uptime")
+# setup mode
+level(0)
+assert shell()[0].startswith("Denied")
+app.action("override", {"client": "ai", "device": "*", "hours": "1"})
+assert shell("apt update") == ("exit: 0\nran\n", False)
+assert "full (no asking)" in app.call_tool("ai", "list_devices", {})[0]
+assert "Setup mode: ai has full access to all devices" in app.page()
+assert app.load()["clients"]["ai"]["perms"] == {}
+app.action("stopoverride", {"client": "ai", "device": "*"})
+assert shell()[0].startswith("Denied")
+app.action("override", {"client": "ai", "device": "tv", "hours": "1"})
+real = app.time.time
+app.time.time = lambda: real() + 3601
+assert shell()[0].startswith("Denied")  # expired
+app.time.time = real
+assert app.action("override", {"client": "ai", "device": "nope", "hours": "1"}).startswith("Invalid")
+app.action("stopoverride", {"client": "ai", "device": "tv"})
+level(3)
+
 for tab, _ in app.TABS:
     assert f"href='./?tab={tab}' class=on" in app.page(tab=tab)
     open(f"{os.environ.get('SHOTS', tmp)}/{tab}.html", "w").write(app.page(tab=tab))

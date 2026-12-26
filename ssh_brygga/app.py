@@ -95,6 +95,20 @@ def approval(client, device, command):
             "run_shell again with exactly the same command within 10 minutes.")
 
 
+def overrides(client_cfg):
+    """Active setup-mode entries: {device or "*": expiry, where 0 means until stopped}."""
+    return {d: t for d, t in client_cfg.get("override", {}).items() if not t or t > time.time()}
+
+
+def effective(cfg, client, device):
+    """(level, setup_mode). Setup mode overrides the saved level without changing it."""
+    client_cfg = cfg["clients"].get(client, {})
+    active = overrides(client_cfg)
+    if device in cfg["devices"] and (device in active or "*" in active):
+        return 4, True
+    return client_cfg.get("perms", {}).get(device, 0), False
+
+
 def commands(text):
     """Lines of the form 'name = command'."""
     out = {}
@@ -143,7 +157,7 @@ def install_key(name, dev, password):
     return "Done. The bridge now logs in with its key."
 
 
-def run_ssh(name, dev, command):
+def run_ssh(name, dev, command, timeout=60):
     args = ["ssh", "-F", "/dev/null", "-i", path("id_ed25519"), "-p", str(dev["port"]),
             "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + path("hosts", name)]
@@ -153,7 +167,7 @@ def run_ssh(name, dev, command):
     with tempfile.TemporaryFile() as out:
         try:
             code = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=out,
-                                  stderr=subprocess.STDOUT, timeout=60).returncode
+                                  stderr=subprocess.STDOUT, timeout=timeout).returncode
         except subprocess.TimeoutExpired:
             code = "timeout"
         out.seek(0)
@@ -175,12 +189,12 @@ TOOLS = [
 def call_tool(client, tool, args):
     """Returns (text, is_error). Reloads the configuration so that changes apply at once."""
     cfg = load()
-    perms = cfg["clients"].get(client, {}).get("perms", {})
+    perms = {d: effective(cfg, client, d)[0] for d in cfg["devices"]}
     if tool == "list_devices":
         return json.dumps({n: {"level": LEVELS[perms[n]], "commands": list(allowed(d, perms[n]))}
                            for n, d in cfg["devices"].items() if perms.get(n)}, ensure_ascii=False), False
     device = str(args.get("device", ""))
-    dev, level = cfg["devices"].get(device), perms.get(device, 0)
+    dev, (level, setup) = cfg["devices"].get(device), effective(cfg, client, device)
     command = None
     if dev and level and tool == "run_named":
         command = allowed(dev, level).get(str(args.get("name", "")))
@@ -194,8 +208,9 @@ def call_tool(client, tool, args):
         answer = approval(client, device, command)
         if answer:
             return answer, True
-    code, output = run_ssh(device, dev, command)
-    audit(client=client, device=device, tool=tool, command=command[:500], result=code)
+    code, output = run_ssh(device, dev, command, 600 if setup else 60)
+    audit(client=client, device=device, tool=tool, command=command[:500], result=code,
+          **({"setup_mode": True} if setup else {}))
     return f"exit: {code}\n{output}", code != 0
 
 
@@ -255,7 +270,7 @@ class Mcp(Base):
         if method == "initialize":
             res["result"] = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                              "capabilities": {"tools": {}},
-                             "serverInfo": {"name": "ssh-bridge", "version": "0.5.0"}}
+                             "serverInfo": {"name": "ssh-bridge", "version": "0.6.0"}}
         elif method == "ping":
             res["result"] = {}
         elif method == "tools/list":
@@ -282,6 +297,7 @@ CSS = """
 @media(prefers-color-scheme:dark){:root{--bg:#111315;--card:#1d1f23;--text:#eceef1;--muted:#a6abb3;--line:#383c43;--accent:#29a3e8;--danger:#ff6b6b;--ok:#6fcf73}}
 :root{color-scheme:light dark}
 *{box-sizing:border-box}
+html{background:var(--bg)}
 body{margin:0 auto;max-width:640px;padding:12px;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,sans-serif}
 header{display:flex;align-items:center;justify-content:space-between;gap:12px}
 header form,header button{width:auto}
@@ -301,6 +317,7 @@ button.quiet{background:transparent;color:var(--danger);border-color:var(--line)
 .muted{color:var(--muted);font-size:.9rem;font-weight:400}
 .ok{color:var(--ok)}.bad{color:var(--danger)}
 .note{border-color:var(--accent);overflow-wrap:anywhere}
+.warn{border:2px solid var(--danger)}
 pre,textarea{font-family:monospace;font-size:.85rem}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}
 """
@@ -361,10 +378,19 @@ def access_tab(cfg):
             choices = "".join(f"<option value={i}{' selected' if i == cur else ''}>{l}</option>"
                               for i, l in enumerate(LEVELS))
             rows += f'<label class=row><span>{esc(d)}</span><select name="p_{esc(d)}">{choices}</select></label>'
+        targets = "<option value='*'>All devices, also new ones</option>" + "".join(
+            f"<option>{esc(d)}</option>" for d in cfg["devices"])
+        setup = "<details><summary>Setup mode (full access)</summary>" + form(
+            "override?tab=access",
+            "<p class=muted>Any command without approval, up to 10 minutes per command. Saved permissions return afterwards.</p>"
+            f"<label>Device<select name=device>{targets}</select></label>"
+            "<label>Duration<select name=hours><option value=1>1 hour</option><option value=8>8 hours</option>"
+            "<option value=24>24 hours</option><option value=0>Until I stop it</option></select></label>"
+            "<button>Start setup mode</button>", client=c) + "</details>"
         out.append(f"<div class=card><h2>{esc(c)}</h2>"
                    + (form("perms?tab=access", rows + "<button>Save permissions</button>", client=c) if rows
                       else "<p class=muted>Add a device first.</p>")
-                   + "<details><summary>Token and removal</summary>"
+                   + setup + "<details><summary>Token and removal</summary>"
                    + button("newtoken", "access", "New token (the old one stops working)", True, client=c)
                    + button("delclient", "access", "Remove client", True, client=c) + "</details></div>")
     out.append("<details><summary>＋ Add AI client</summary>" + form(
@@ -387,7 +413,7 @@ def log_tab(cfg):
         except ValueError:
             continue
         result = e.get("result", "")
-        kind = "ok" if result == 0 else "muted" if "approv" in str(result) or "godk" in str(result) else "bad"
+        kind = "ok" if result == 0 else "muted" if any(w in str(result) for w in ("approv", "godk", "start", "stop")) else "bad"
         label = "ok" if result == 0 else f"exit {result}" if isinstance(result, int) else result
         out.append(f"<div class=card><div class=row><b>{esc(e.get('client', ''))} → {esc(e.get('device', ''))}</b>"
                    f"<span class={kind}>{esc(label)}</span></div><span class=muted>{esc(e.get('time', ''))}</span>"
@@ -410,20 +436,27 @@ def page(message="", extra="", tab="devices"):
     views = {"devices": devices_tab, "access": access_tab, "log": log_tab, "setup": setup_tab}
     tab = tab if tab in views else "devices"
     on = cfg["enabled"]
-    out = ["<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>",
-           f"<style>{CSS}</style>",
+    out = ["<!doctype html><html lang=en><head><meta charset=utf-8>"
+           "<meta name=viewport content='width=device-width,initial-scale=1'><meta name=color-scheme content='light dark'>"
+           f"<title>SSH Bridge</title><style>{CSS}</style></head><body>",
            f"<header><h2>{'🟢 Bridge is on' if on else '🔴 Bridge is off'}</h2>"
            + button("toggle", tab, "Turn off" if on else "Turn on", on) + "</header>"]
     if message:
         out.append(f"<div class='card note'>{esc(message)}</div>")
     out.append(extra)
+    for c, cl in cfg["clients"].items():
+        for d, until in overrides(cl).items():
+            when = "until you stop it" if not until else "until " + time.strftime("%d %b %H:%M", time.localtime(until))
+            out.append(f"<div class='card warn'><b>Setup mode: {esc(c)} has full access to "
+                       f"{'all devices' if d == '*' else esc(d)}</b><p class=muted>{when}</p>"
+                       + button("stopoverride", tab, "Stop now", client=c, device=d) + "</div>")
     for i, r in pending().items():
         if not r["approved"]:
             out.append(f"<div class='card note'><b>{esc(r['client'])} wants to run on {esc(r['device'])}:</b>"
                        f"<pre>{esc(r['command'])}</pre>" + button("approve", tab, "Approve once", id=i)
                        + button("reject", tab, "Reject", True, id=i) + "</div>")
     links = "".join(f"<a href='./?tab={k}'{' class=on' if k == tab else ''}>{v}</a>" for k, v in TABS)
-    out.append(f"<nav>{links}</nav>{views[tab](cfg)}<p><a class=muted href='./?tab={tab}'>Refresh page</a></p>")
+    out.append(f"<nav>{links}</nav>{views[tab](cfg)}<p><a class=muted href='./?tab={tab}'>Refresh page</a></p></body></html>")
     return "".join(out)
 
 
@@ -452,6 +485,17 @@ def action(name, f):
         elif name == "delclient":
             clients.pop(c, None)
             drop_pending(client=c)
+        elif name == "override" and c in clients:
+            hours = f.get("hours", "")
+            if (d != "*" and d not in devices) or hours not in ("1", "8", "24", "0"):
+                return "Invalid setup mode request."
+            clients[c].setdefault("override", {})[d] = time.time() + int(hours) * 3600 if int(hours) else 0
+            audit(client=c, device=d, tool="setup_mode", result="started" if hours == "0" else f"started for {hours} h")
+            msg = "Setup mode is on."
+        elif name == "stopoverride" and c in clients:
+            clients[c].get("override", {}).pop(d, None)
+            audit(client=c, device=d, tool="setup_mode", result="stopped")
+            msg = "Setup mode is off."
         elif name == "newtoken" and c in clients:
             token = secrets.token_urlsafe(32)
             clients[c]["hash"] = digest(token)
@@ -500,6 +544,7 @@ def action(name, f):
             drop_pending(device=d)
             for cl in clients.values():
                 cl["perms"].pop(d, None)
+                cl.get("override", {}).pop(d, None)
             if os.path.exists(path("hosts", d)):
                 os.remove(path("hosts", d))
         elif name in ("scan", "trust") and d in devices:
