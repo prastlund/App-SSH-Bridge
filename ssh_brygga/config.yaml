@@ -1,5 +1,5 @@
 name: SSH-brygga
-version: "0.1.0"
+version: "0.2.0"
 slug: ssh_brygga
 description: MCP-brygga till SSH med rättigheter per AI-klient och enhet
 arch:
@@ -14,3 +14,13 @@ ports:
   8722/tcp: 8722
 ports_description:
   8722/tcp: MCP-anslutning för AI-klienter
+options:
+  devices: []
+schema:
+  devices:
+    - name: str
+      host: str
+      user: str
+      port: port?
+      preset: list(linux|windows|unifi|webos|annan)?
+      legacy: bool?

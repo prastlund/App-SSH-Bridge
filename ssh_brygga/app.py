@@ -177,7 +177,7 @@ class Mcp(Base):
         if method == "initialize":
             res["result"] = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                              "capabilities": {"tools": {}},
-                             "serverInfo": {"name": "ssh-brygga", "version": "0.1.0"}}
+                             "serverInfo": {"name": "ssh-brygga", "version": "0.2.0"}}
         elif method == "ping":
             res["result"] = {}
         elif method == "tools/list":
@@ -199,58 +199,92 @@ def form(action, inner, **hidden):
     return f'<form method=post action="{action}">{h}{inner}</form>'
 
 
-def page(message=""):
+CSS = """
+:root{--bg:#f4f5f7;--card:#fff;--text:#1c1c1e;--muted:#5f6368;--line:#d9dce1;--accent:#0277bd;--danger:#c62828}
+@media(prefers-color-scheme:dark){:root{--bg:#111315;--card:#1d1f23;--text:#eceef1;--muted:#a6abb3;--line:#383c43;--accent:#29a3e8;--danger:#ff6b6b}}
+:root{color-scheme:light dark}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:640px;padding:12px;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,sans-serif}
+h2{font-size:1.05rem;margin:24px 0 8px}
+.card,details{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:10px 0}
+details details{margin:10px 0 0;padding:10px}
+summary{cursor:pointer;font-weight:600}
+input,select,textarea,button{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;width:100%;margin:4px 0}
+input[type=checkbox]{width:auto;margin-right:8px}
+button{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;cursor:pointer}
+button.quiet{background:transparent;color:var(--danger);border-color:var(--line)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.row select{width:45%}
+.muted{color:var(--muted);font-size:.9rem}
+.note{border-color:var(--accent);overflow-wrap:anywhere}
+pre,textarea{font-family:monospace;font-size:.85rem}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}
+"""
+
+
+def danger(action, label, **hidden):
+    return form(action, f"<button class=quiet>{label}</button>", **hidden)
+
+
+def page(message="", extra=""):
     cfg = load()
     with open(path("id_ed25519.pub")) as f:
         pub = f.read().strip()
-    out = ["<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
-           "<style>body{font-family:sans-serif;max-width:700px;margin:auto;padding:12px}"
-           "input,select,textarea,button{font:inherit;margin:3px 0;max-width:100%}textarea{width:100%}"
-           "section{border-top:1px solid #ccc;padding:8px 0}code{word-break:break-all}</style>",
-           "<h2>SSH-brygga</h2>"]
-    if message:
-        out.append(f"<section><b>{esc(message)}</b></section>")
     on = cfg["enabled"]
-    out.append(form("toggle", f"<button>{'Stäng av bryggan' if on else 'Slå på bryggan'}</button>"))
-    out.append(f"<section>Lägg in denna publika nyckel på varje enhet:<br><code>{esc(pub)}</code></section>")
+    out = ["<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>",
+           f"<style>{CSS}</style>"]
+    if message:
+        out.append(f"<div class='card note'>{esc(message)}</div>")
+    out.append(extra)
+    out.append(f"<div class=card><b>{'🟢 Bryggan är på' if on else '🔴 Bryggan är avstängd'}</b>"
+               + form("toggle", f"<button{' class=quiet' if on else ''}>{'Stäng av' if on else 'Slå på'}</button>") + "</div>")
 
-    out.append("<h3>Rättigheter</h3>")
-    if not cfg["clients"]:
-        out.append("<p>Lägg till en AI-klient nedan.</p>")
+    out.append("<h2>Enheter</h2>")
+    if not cfg["devices"]:
+        out.append("<p class=muted>Inga enheter än.</p>")
+    for d, dev in cfg["devices"].items():
+        trusted = os.path.exists(path("hosts", d))
+        out.append(f"<details{'' if trusted else ' open'}><summary>{'✅' if trusted else '⚠️'} {esc(d)}</summary>"
+                   f"<p class=muted>{esc(dev['user'])}@{esc(dev['host'])}:{dev['port']}</p>"
+                   + ("" if trusted else form("scan", "<button>Hämta värdnyckel</button>", device=d))
+                   + "<details><summary>Kommandon</summary>"
+                   + form("cmds", "<p class=muted>Ett per rad: namn = kommando</p>"
+                                  f"<label>Läsa<textarea name=read rows=4>{esc(dev['read'])}</textarea></label>"
+                                  f"<label>Styra<textarea name=control rows=4>{esc(dev['control'])}</textarea></label>"
+                                  "<button>Spara kommandon</button>", device=d)
+                   + "</details>" + danger("deldevice", "Ta bort enhet", device=d) + "</details>")
+    opts = "".join(f"<option>{p}</option>" for p in PRESETS)
+    out.append("<details><summary>＋ Ny enhet</summary>" + form(
+        "adddevice", "<input name=name placeholder='Namn, t.ex. nas' required autocapitalize=none>"
+        "<input name=host placeholder='IP eller värdnamn' required autocapitalize=none>"
+        "<input name=user placeholder='SSH-användare' required autocapitalize=none>"
+        f"<label>Port<input name=port type=number value=22></label><label>Typ<select name=preset>{opts}</select></label>"
+        "<label><input type=checkbox name=legacy>Äldre SSH (ssh-rsa)</label>"
+        "<button>Lägg till enhet</button>") + "</details>")
+    out.append("<details><summary>Publik SSH-nyckel</summary><p class=muted>Lägg in på varje enhet. Tryck i rutan för att markera allt.</p>"
+               f"<textarea readonly rows=4 onclick='this.select()'>{esc(pub)}</textarea></details>")
+
+    out.append("<h2>AI-klienter och rättigheter</h2>")
     for c, cl in cfg["clients"].items():
         rows = ""
         for d in cfg["devices"]:
             cur = cl["perms"].get(d, 0)
-            opts = "".join(f"<option value={i}{' selected' if i == cur else ''}>{l}</option>"
-                           for i, l in enumerate(LEVELS))
-            rows += f'<div>{esc(d)}: <select name="p_{esc(d)}">{opts}</select></div>'
-        out.append(f"<section><b>{esc(c)}</b>" + form("perms", rows + "<button>Spara</button>", client=c)
-                   + form("delclient", "<button>Ta bort klient</button>", client=c) + "</section>")
-    out.append(form("addclient", "<input name=name placeholder='t.ex. claude eller lokal' required> "
-                                 "<button>Lägg till klient</button>"))
+            choices = "".join(f"<option value={i}{' selected' if i == cur else ''}>{l}</option>"
+                              for i, l in enumerate(LEVELS))
+            rows += f'<label class=row><span>{esc(d)}</span><select name="p_{esc(d)}">{choices}</select></label>'
+        out.append(f"<details open><summary>{esc(c)}</summary>"
+                   + (form("perms", rows + "<button>Spara rättigheter</button>", client=c) if rows
+                      else "<p class=muted>Lägg till en enhet först.</p>")
+                   + danger("delclient", "Ta bort klient", client=c) + "</details>")
+    out.append("<details><summary>＋ Ny klient</summary>" + form(
+        "addclient", "<input name=name placeholder='t.ex. claude eller lokal' required autocapitalize=none>"
+                     "<button>Lägg till klient</button>") + "</details>")
 
-    out.append("<h3>Enheter</h3>")
-    for d, dev in cfg["devices"].items():
-        trusted = os.path.exists(path("hosts", d))
-        out.append(f"<section><b>{esc(d)}</b> {esc(dev['user'])}@{esc(dev['host'])}:{dev['port']}<br>"
-                   + ("Värdnyckel godkänd" if trusted else form("scan", "<button>Hämta värdnyckel</button>", device=d))
-                   + "<details><summary>Kommandon</summary>"
-                   + form("cmds", f"Läsa (namn = kommando)<textarea name=read rows=4>{esc(dev['read'])}</textarea>"
-                                  f"Styra<textarea name=control rows=4>{esc(dev['control'])}</textarea>"
-                                  "<button>Spara</button>", device=d)
-                   + "</details>" + form("deldevice", "<button>Ta bort enhet</button>", device=d) + "</section>")
-    opts = "".join(f"<option>{p}</option>" for p in PRESETS)
-    out.append("<section><b>Ny enhet</b>" + form(
-        "adddevice", "<input name=name placeholder=Namn required><br><input name=host placeholder='IP eller värdnamn' required>"
-        "<br><input name=user placeholder=Användare required><br><input name=port type=number value=22><br>"
-        f"Typ <select name=preset>{opts}</select><br><label><input type=checkbox name=legacy> Äldre SSH (ssh-rsa)</label>"
-        "<br><button>Lägg till enhet</button>") + "</section>")
-
-    out.append("<h3>Logg</h3><pre style='white-space:pre-wrap'>")
+    log = ""
     if os.path.exists(path("audit.jsonl")):
         with open(path("audit.jsonl")) as f:
-            out.append(esc("".join(f.readlines()[-30:])))
-    out.append("</pre>")
+            log = "".join(reversed(f.readlines()[-30:]))
+    out.append(f"<h2>Logg</h2><div class=card><pre>{esc(log) or 'Inget än.'}</pre></div>")
     return "".join(out)
 
 
@@ -323,11 +357,10 @@ class Ui(Base):
         extra = ""
         if isinstance(message, tuple):
             _, d, prints = message
-            extra = (f"<section><b>Jämför fingeravtrycket med det på {esc(d)}:</b><pre style='white-space:pre-wrap'>"
-                     f"{esc(prints)}</pre>" + form("trust", "<button>Lita på nyckeln</button>", device=d) + "</section>")
+            extra = (f"<div class='card note'><b>Jämför fingeravtrycket med det på {esc(d)}:</b><pre>{esc(prints)}</pre>"
+                     + form("trust", "<button>Lita på nyckeln</button>", device=d) + "</div>")
             message = ""
-        self.reply(200, (page(message) + extra if not extra else page().replace("</h2>", "</h2>" + extra, 1)).encode(),
-                   "text/html; charset=utf-8", [("Cache-Control", "no-store")])
+        self.reply(200, page(message, extra).encode(), "text/html; charset=utf-8", [("Cache-Control", "no-store")])
 
     def do_GET(self):
         if self.guard():
@@ -340,6 +373,27 @@ class Ui(Base):
         self.show(action(self.path.rsplit("/", 1)[-1], fields))
 
 
+def import_devices():
+    """Lägger till enheter från appens konfiguration. Ändrar aldrig befintliga och ger inga rättigheter."""
+    try:
+        with open(path("options.json")) as f:
+            wanted = json.load(f).get("devices", [])
+    except FileNotFoundError:
+        return
+    for d in wanted:
+        name = d.get("name", "")
+        if name in load().get("imported", []):
+            continue
+        fields = {k: str(d[k]) for k in ("name", "host", "user", "port", "preset") if k in d}
+        if d.get("legacy"):
+            fields["legacy"] = "on"
+        if "tillagd" in action("adddevice", fields):
+            with LOCK:
+                cfg = load()
+                cfg.setdefault("imported", []).append(name)
+                save(cfg)
+
+
 def init():
     os.makedirs(path("hosts"), exist_ok=True)
     if not os.path.exists(path("id_ed25519")):
@@ -350,6 +404,7 @@ def init():
 if __name__ == "__main__":
     os.umask(0o077)
     init()
+    import_devices()
     ui = ThreadingHTTPServer(("0.0.0.0", UI_PORT), Ui)
     threading.Thread(target=ui.serve_forever, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", MCP_PORT), Mcp).serve_forever()
