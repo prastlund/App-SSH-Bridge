@@ -8,7 +8,8 @@ DATA = os.environ.get("DATA_DIR", "/data")
 INGRESS_IP = os.environ.get("INGRESS_IP", "172.30.32.2")
 MCP_PORT = int(os.environ.get("MCP_PORT", "8722"))
 UI_PORT = int(os.environ.get("UI_PORT", "8099"))
-LEVELS = ["ingen", "läsa", "styra", "full"]
+LEVELS = ["ingen", "läsa", "styra", "full (fråga först)", "full (utan fråga)"]
+APPROVAL_TTL = 600  # sekunder
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
 HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}")
 USER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._\\-]{0,63}")
@@ -48,6 +49,49 @@ def digest(token):
 def audit(**entry):
     with LOCK, open(path("audit.jsonl"), "a") as f:
         f.write(json.dumps({"tid": time.strftime("%F %T"), **entry}, ensure_ascii=False) + "\n")
+
+
+def pending():
+    """Förfrågningar om godkännande som inte har gått ut."""
+    try:
+        with open(path("pending.json")) as f:
+            items = json.load(f)
+    except FileNotFoundError:
+        return {}
+    return {i: r for i, r in items.items() if time.time() - r["tid"] < APPROVAL_TTL}
+
+
+def save_pending(items):
+    with open(path("pending.tmp"), "w") as f:
+        json.dump(items, f)
+    os.replace(path("pending.tmp"), path("pending.json"))
+
+
+def drop_pending(**match):
+    save_pending({i: r for i, r in pending().items() if any(r[k] != v for k, v in match.items())})
+
+
+def approval(client, device, command):
+    """None om kommandot är godkänt (gäller en gång), annars svaret till AI:n."""
+    if len(command) > 2000 or any(not c.isprintable() and c not in "\n\t" for c in command):
+        return "Nekad: för långt kommando eller dolda tecken."
+    with LOCK:
+        items = pending()
+        wanted = (client, device, command)
+        i = next((i for i, r in items.items() if (r["klient"], r["enhet"], r["kommando"]) == wanted), None)
+        if i and items[i]["godkänd"]:
+            del items[i]
+            save_pending(items)
+            return None
+        if not i:
+            if sum(r["klient"] == client for r in items.values()) >= 5:
+                return "Nekad: för många förfrågningar väntar redan."
+            items[secrets.token_hex(8)] = {"klient": client, "enhet": device, "kommando": command,
+                                           "tid": time.time(), "godkänd": False}
+            save_pending(items)
+            audit(klient=client, enhet=device, kommando=command, resultat="väntar på godkännande")
+    return ("Väntar på godkännande. Be användaren godkänna i SSH-bryggans gränssnitt och anropa sedan "
+            "run_shell igen med exakt samma kommando, inom 10 minuter.")
 
 
 def commands(text):
@@ -121,7 +165,7 @@ TOOLS = [
     {"name": "run_named", "description": "Kör ett namngivet kommando på en enhet.",
      "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "name": {"type": "string"}},
                      "required": ["device", "name"]}},
-    {"name": "run_shell", "description": "Kör valfritt kommando. Kräver nivån full på enheten.",
+    {"name": "run_shell", "description": "Kör valfritt kommando. Kräver nivån full. Kan kräva att användaren godkänner först; anropa då igen med samma kommando.",
      "inputSchema": {"type": "object", "properties": {"device": {"type": "string"}, "command": {"type": "string"}},
                      "required": ["device", "command"]}},
 ]
@@ -145,6 +189,10 @@ def call_tool(client, tool, args):
         audit(klient=client, enhet=device, verktyg=tool, resultat="nekad",
               begärt=str(args.get("name") or args.get("command") or "")[:500])
         return "Nekad: saknar rättighet, eller så finns inte enheten/kommandot.", True
+    if tool == "run_shell" and level < 4:
+        answer = approval(client, device, command)
+        if answer:
+            return answer, True
     code, output = run_ssh(device, dev, command)
     audit(klient=client, enhet=device, verktyg=tool, kommando=command[:500], resultat=code)
     return f"exit: {code}\n{output}", code != 0
@@ -206,7 +254,7 @@ class Mcp(Base):
         if method == "initialize":
             res["result"] = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                              "capabilities": {"tools": {}},
-                             "serverInfo": {"name": "ssh-brygga", "version": "0.3.0"}}
+                             "serverInfo": {"name": "ssh-brygga", "version": "0.4.0"}}
         elif method == "ping":
             res["result"] = {}
         elif method == "tools/list":
@@ -243,7 +291,7 @@ input[type=checkbox]{width:auto;margin-right:8px}
 button{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;cursor:pointer}
 button.quiet{background:transparent;color:var(--danger);border-color:var(--line)}
 .row{display:flex;align-items:center;justify-content:space-between;gap:12px}
-.row select{width:45%}
+.row select{width:65%}
 .muted{color:var(--muted);font-size:.9rem}
 .note{border-color:var(--accent);overflow-wrap:anywhere}
 pre,textarea{font-family:monospace;font-size:.85rem}
@@ -265,8 +313,13 @@ def page(message="", extra=""):
     if message:
         out.append(f"<div class='card note'>{esc(message)}</div>")
     out.append(extra)
+    for i, r in pending().items():
+        if not r["godkänd"]:
+            out.append(f"<div class='card note'><b>{esc(r['klient'])} vill köra på {esc(r['enhet'])}:</b>"
+                       f"<pre>{esc(r['kommando'])}</pre>" + form("approve", "<button>Godkänn en gång</button>", id=i)
+                       + danger("reject", "Neka", id=i) + "</div>")
     out.append(f"<div class=card><b>{'🟢 Bryggan är på' if on else '🔴 Bryggan är avstängd'}</b>"
-               + form("toggle", f"<button{' class=quiet' if on else ''}>{'Stäng av' if on else 'Slå på'}</button>") + "</div>")
+               + form("toggle", f"<button{' class=quiet' if on else ''}>{'Stäng av' if on else 'Slå på'}</button>") + "<a href='./'>Uppdatera sidan</a></div>")
 
     out.append("<h2>Enheter</h2>")
     if not cfg["devices"]:
@@ -280,6 +333,13 @@ def page(message="", extra=""):
                        "installkey", "<p class=muted>Lösenordet används en gång och sparas inte. Fungerar på Linux, inte Windows.</p>"
                        "<input type=password name=password placeholder='Enhetens SSH-lösenord' required autocomplete=off>"
                        "<button>Lägg in nyckeln</button>", device=d) + "</details>" if trusted else "")
+                   + "<details><summary>Redigera</summary>" + form(
+                       "editdevice", f"<label>IP eller värdnamn<input name=host value='{esc(dev['host'])}' required></label>"
+                       f"<label>SSH-användare<input name=user value='{esc(dev['user'])}' required></label>"
+                       f"<label>Port<input name=port type=number value={int(dev['port'])}></label>"
+                       f"<label><input type=checkbox name=legacy{' checked' if dev.get('legacy') else ''}>Äldre SSH (ssh-rsa)</label>"
+                       "<p class=muted>Ändrad adress eller port kräver ny värdnyckel.</p><button>Spara enhet</button>",
+                       device=d) + "</details>"
                    + "<details><summary>Kommandon</summary>"
                    + form("cmds", "<p class=muted>Ett per rad: namn = kommando</p>"
                                   f"<label>Läsa<textarea name=read rows=4>{esc(dev['read'])}</textarea></label>"
@@ -308,6 +368,7 @@ def page(message="", extra=""):
         out.append(f"<details open><summary>{esc(c)}</summary>"
                    + (form("perms", rows + "<button>Spara rättigheter</button>", client=c) if rows
                       else "<p class=muted>Lägg till en enhet först.</p>")
+                   + form("newtoken", "<button class=quiet>Ny token (den gamla slutar gälla)</button>", client=c)
                    + danger("delclient", "Ta bort klient", client=c) + "</details>")
     out.append("<details><summary>＋ Ny klient</summary>" + form(
         "addclient", "<input name=name placeholder='t.ex. claude eller lokal' required autocapitalize=none>"
@@ -345,8 +406,38 @@ def action(name, f):
             msg = f"Token för {n}, visas bara nu: {token}  (URL: /c/{token}/mcp)"
         elif name == "delclient":
             clients.pop(c, None)
+            drop_pending(klient=c)
+        elif name == "newtoken" and c in clients:
+            token = secrets.token_urlsafe(32)
+            clients[c]["hash"] = digest(token)
+            drop_pending(klient=c)
+            msg = f"Ny token för {c}, visas bara nu: {token}  (URL: /c/{token}/mcp)"
+        elif name in ("approve", "reject"):
+            items = pending()
+            r = items.get(f.get("id", ""))
+            if not r:
+                return "Förfrågan har gått ut eller är redan hanterad."
+            if name == "approve":
+                r.update(godkänd=True, tid=time.time())
+                msg = "Godkänt. Be AI:n köra kommandot igen."
+            else:
+                del items[f["id"]]
+                msg = "Nekat."
+            save_pending(items)
+            audit(klient=r["klient"], enhet=r["enhet"], kommando=r["kommando"],
+                  resultat="godkänd" if name == "approve" else "nekad av användaren")
+        elif name == "editdevice" and d in devices:
+            host, user, port = (f.get(k, "").strip() for k in ("host", "user", "port"))
+            if not (HOST.fullmatch(host) and USER.fullmatch(user) and port.isdigit() and 0 < int(port) < 65536):
+                return "Ogiltiga uppgifter."
+            if (host, int(port)) != (devices[d]["host"], devices[d]["port"]):
+                for file in (path("hosts", d), path("hosts", d + ".pending")):
+                    if os.path.exists(file):
+                        os.remove(file)
+            devices[d].update(host=host, user=user, port=int(port), legacy="legacy" in f)
+            drop_pending(enhet=d)
         elif name == "perms" and c in clients:
-            clients[c]["perms"] = {n: int(f[f"p_{n}"]) for n in devices if f.get(f"p_{n}") in ("1", "2", "3")}
+            clients[c]["perms"] = {n: int(f[f"p_{n}"]) for n in devices if f.get(f"p_{n}") in ("1", "2", "3", "4")}
         elif name == "adddevice":
             n, host, user = (f.get(k, "").strip() for k in ("name", "host", "user"))
             port = f.get("port", "22")
@@ -361,6 +452,7 @@ def action(name, f):
             devices[d].update(read=f.get("read", ""), control=f.get("control", ""))
         elif name == "deldevice" and d in devices:
             del devices[d]
+            drop_pending(enhet=d)
             for cl in clients.values():
                 cl["perms"].pop(d, None)
             if os.path.exists(path("hosts", d)):

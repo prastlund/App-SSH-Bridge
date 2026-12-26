@@ -17,7 +17,8 @@ Ny version: höj `version` i `ssh_brygga/config.yaml`, så erbjuder HA en uppdat
 - **ingen**: enheten syns inte för klienten.
 - **läsa**: endast kommandona under "Läsa".
 - **styra**: även kommandona under "Styra".
-- **full**: valfritt kommando.
+- **full (fråga först)**: valfritt kommando, efter att du godkänt det i gränssnittet. Godkännandet gäller en gång, för exakt samma kommando, i 10 minuter.
+- **full (utan fråga)**: valfritt kommando direkt.
 
 Kommandona är fasta strängar utan argument från AI:n. "Läsa" är bara så säkert som det du själv lägger dit.
 
@@ -27,6 +28,6 @@ Kommandona är fasta strängar utan argument från AI:n. "Läsa" är bara så s�
 
 ## Begränsningar
 - Ingen OAuth och ingen TLS. Använd bara på LAN tills HTTPS finns framför. Öppna inte porten i routern.
-- Ingen godkännandeknapp per kommando.
+- Godkännande gäller bara fria kommandon, inte de namngivna.
 - Windows, UniFi, webOS och iPad är inte testade.
 - Ge aldrig en klient nivån full på Home Assistant-värden eller en enhet som kan ändra bryggans data.

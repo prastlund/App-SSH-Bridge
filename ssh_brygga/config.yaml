@@ -1,5 +1,5 @@
 name: SSH-brygga
-version: "0.3.0"
+version: "0.4.0"
 slug: ssh_brygga
 description: MCP-brygga till SSH med rättigheter per AI-klient och enhet
 arch:
