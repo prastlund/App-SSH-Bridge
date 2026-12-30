@@ -99,10 +99,57 @@ fake("exec sleep 30")
 assert app.run_ssh("tv", dev, "x", timeout=1) == ("timeout", "")
 fake("echo ran")
 app.LOG_LIMIT = 10
-app.audit(client="ai", result="denied")
+app.audit(client="ai", result=0)
 assert os.path.exists(app.path("audit.jsonl.1"))
 app.LOG_LIMIT = 5_000_000
 level(3)
+
+# unloggable commands, log flooding, approval display
+level(4)
+for bad in ("echo hi #\udcff", "a\0b"):
+    assert shell(bad)[0].startswith("Denied")
+assert "udcff" in open(app.path("denied.jsonl")).read()
+shell("echo KEEPME")
+level(0)
+for _ in range(200):
+    app.call_tool("ai", "run_shell", {"device": "tv", "command": "x" * 90000})
+assert "KEEPME" in app.page(tab="log")
+assert os.path.getsize(app.path("denied.jsonl")) < 20_000
+entries = [l for l in open(app.path("audit.jsonl")) if "KEEPME" in l]
+assert '"running"' in entries[0] and '"result": 0' in entries[1]
+level(3)
+shell("cat \u0456d")
+assert "\\u{0456}d" in app.page()
+
+# web: CSRF, bad input, connection limit
+import json, socket, threading, urllib.error, urllib.parse, urllib.request
+app.INGRESS_IP = "127.0.0.1"
+def serve(handler):
+    server = app.Server(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}"
+ui, url = serve(app.Ui)
+post = lambda data: urllib.request.urlopen(url + "/toggle", urllib.parse.urlencode(data).encode()).read().decode()
+assert "nothing was changed" in post({}) and app.load()["enabled"]
+assert "nothing was changed" in post({"csrf": "\u00e5"})
+post({"csrf": app.CSRF})
+assert not app.load()["enabled"]
+post({"csrf": app.CSRF})
+mcp, url = serve(app.Mcp)
+good = token(app.action("newtoken", {"client": "ai"}))
+def status(body):
+    try:
+        return urllib.request.urlopen(f"{url}/c/{good}/mcp", json.dumps(body).encode()).status
+    except urllib.error.HTTPError as e:
+        return e.code
+assert status({"id": 1, "method": "tools/call", "params": [1]}) == 400
+assert status({"id": 1, "method": "ping"}) == 200
+idle = [socket.create_connection(("127.0.0.1", mcp.server_port)) for _ in range(16)]
+extra_conn = socket.create_connection(("127.0.0.1", mcp.server_port))
+extra_conn.settimeout(5)
+assert extra_conn.recv(1) == b""  # closed at once
+for conn in idle + [extra_conn]:
+    conn.close()
 
 for tab, _ in app.TABS:
     assert f"href='./?tab={tab}' class=on" in app.page(tab=tab)

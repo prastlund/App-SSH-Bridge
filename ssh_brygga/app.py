@@ -11,7 +11,12 @@ UI_PORT = int(os.environ.get("UI_PORT", "8099"))
 LEVELS = ["none", "read", "control", "full (ask first)", "full (no asking)"]
 APPROVAL_TTL = 600  # seconds
 OUTPUT_LIMIT = 20_000  # bytes of command output that are kept
-LOG_LIMIT = 5_000_000  # bytes before the audit log is rotated (one old file is kept)
+LOG_LIMIT = 5_000_000  # bytes before a log is rotated
+LOG_KEEP = 5  # old files kept of the command log
+DENIED_LIMIT = 1_000_000  # bytes, separate log for denied calls (one old file is kept)
+DENIED_PER_MINUTE = 20  # logged denials per client
+CSRF = secrets.token_urlsafe(32)  # new at every start
+DENIALS = {}
 TABS = (("devices", "Devices"), ("access", "Access"), ("log", "Log"), ("setup", "Setup"))
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
 HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}")
@@ -49,13 +54,40 @@ def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def printable_utf8(value):
+    """Text that can always be stored and shown, whatever the client sent."""
+    return value.encode("utf-8", "backslashreplace").decode() if isinstance(value, str) else value
+
+
 def audit(**entry):
+    name, limit, keep = "audit.jsonl", LOG_LIMIT, LOG_KEEP
     with LOCK:
-        log = path("audit.jsonl")
-        if os.path.exists(log) and os.path.getsize(log) > LOG_LIMIT:
+        if entry.get("result") == "denied":
+            name, limit, keep = "denied.jsonl", DENIED_LIMIT, 1
+            now = time.time()
+            recent = [t for t in DENIALS.get(entry.get("client"), []) if now - t < 60]
+            DENIALS[entry.get("client")] = recent + [now] if len(recent) < DENIED_PER_MINUTE else recent
+            if len(recent) >= DENIED_PER_MINUTE:
+                return
+            entry = {k: v[:500] if isinstance(v, str) else v for k, v in entry.items()}
+        log = path(name)
+        if os.path.exists(log) and os.path.getsize(log) > limit:
+            for i in range(keep - 1, 0, -1):
+                if os.path.exists(f"{log}.{i}"):
+                    os.replace(f"{log}.{i}", f"{log}.{i + 1}")
             os.replace(log, log + ".1")
-        with open(log, "a") as f:
+        entry = {k: printable_utf8(v) for k, v in entry.items()}
+        with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps({"time": time.strftime("%F %T"), **entry}, ensure_ascii=False) + "\n")
+
+
+def runnable(command):
+    """False for text that cannot be logged exactly or passed to ssh as it is."""
+    try:
+        command.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return "\0" not in command
 
 
 def pending():
@@ -226,18 +258,47 @@ def call_tool(client, tool, args):
         audit(client=client, device=device, tool=tool, result="denied",
               requested=str(args.get("name") or args.get("command") or ""))
         return "Denied: no permission, or the device/command does not exist.", True
+    if not runnable(command):
+        audit(client=client, device=device, tool=tool, result="denied", requested=command)
+        return "Denied: the command contains characters that cannot be logged.", True
     if tool == "run_shell" and level < 4:
         answer = approval(client, device, command)
         if answer:
             return answer, True
+    entry = {"client": client, "device": device, "tool": tool, "command": command, "id": secrets.token_hex(8),
+             **({"setup_mode": True} if setup else {})}
+    audit(**entry, result="running")  # if this cannot be written, nothing runs
     code, output = run_ssh(device, dev, command, 600 if setup else 60)
-    audit(client=client, device=device, tool=tool, command=command, result=code,
-          **({"setup_mode": True} if setup else {}))
+    audit(**entry, result=code)
     return f"exit: {code}\n{output}", code != 0
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    max_total, max_per_ip = 64, 16
+
+    def __init__(self, *args):
+        self.open, self.guard_lock = {}, threading.Lock()
+        super().__init__(*args)
+
+    def process_request(self, request, address):
+        ip = address[0]
+        with self.guard_lock:
+            if sum(self.open.values()) >= self.max_total or self.open.get(ip, 0) >= self.max_per_ip:
+                return self.shutdown_request(request)
+            self.open[ip] = self.open.get(ip, 0) + 1
+        super().process_request(request, address)
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            with self.guard_lock:
+                self.open[address[0]] -= 1
+
+
 class Base(BaseHTTPRequestHandler):
-    timeout = 90
+    timeout = 20  # seconds of silence on a connection
 
     def log_message(self, *a):  # the path may contain a token
         pass
@@ -284,6 +345,8 @@ class Mcp(Base):
         try:
             msg = json.loads(self.body())
             method, mid, params = msg["method"], msg.get("id"), msg.get("params") or {}
+            if not isinstance(params, dict) or not isinstance(params.get("arguments") or {}, dict):
+                raise ValueError("bad parameters")
         except (ValueError, KeyError, TypeError, AttributeError):
             return self.reply(400)
         if mid is None:
@@ -292,7 +355,7 @@ class Mcp(Base):
         if method == "initialize":
             res["result"] = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                              "capabilities": {"tools": {}},
-                             "serverInfo": {"name": "ssh-bridge", "version": "0.7.0"}}
+                             "serverInfo": {"name": "ssh-bridge", "version": "0.8.0"}}
         elif method == "ping":
             res["result"] = {}
         elif method == "tools/list":
@@ -310,7 +373,7 @@ def esc(s):
 
 
 def form(action, inner, **hidden):
-    h = "".join(f'<input type=hidden name="{k}" value="{esc(v)}">' for k, v in hidden.items())
+    h = "".join(f'<input type=hidden name="{k}" value="{esc(v)}">' for k, v in {**hidden, "csrf": CSRF}.items())
     return f'<form method=post action="{action}">{h}{inner}</form>'
 
 
@@ -347,6 +410,14 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}
 
 def button(action, tab, label, quiet=False, **hidden):
     return form(f"{action}?tab={tab}", f"<button{' class=quiet' if quiet else ''}>{label}</button>", **hidden)
+
+
+def escaped_note(command):
+    """Extra line that reveals lookalike and invisible characters."""
+    if command.isascii():
+        return ""
+    shown = "".join(c if ord(c) < 128 else f"\\u{{{ord(c):04x}}}" for c in command)
+    return f"<p class=bad>Contains non-ASCII characters. Check them:</p><pre>{esc(shown)}</pre>"
 
 
 def devices_tab(cfg):
@@ -429,19 +500,25 @@ def access_tab(cfg):
 
 def log_tab(cfg):
     lines = []
-    if os.path.exists(path("audit.jsonl")):
-        with open(path("audit.jsonl")) as f:
-            lines = f.readlines()[-50:]
+    for name, count in (("audit.jsonl", 100), ("denied.jsonl", 20)):
+        if os.path.exists(path(name)):
+            with open(path(name), encoding="utf-8", errors="replace") as f:
+                lines += f.readlines()[-count:]
     old = {"tid": "time", "klient": "client", "enhet": "device", "kommando": "command",
            "resultat": "result", "verktyg": "tool", "begärt": "requested"}
-    out = []
-    for line in reversed(lines):
+    entries = []
+    for line in lines:
         try:
-            e = {old.get(k, k): v for k, v in json.loads(line).items()}
+            entries.append({old.get(k, k): v for k, v in json.loads(line).items()})
         except ValueError:
             continue
+    entries.sort(key=lambda e: str(e.get("time", "")))
+    finished = {e.get("id") for e in entries if e.get("result") != "running"}
+    entries = [e for e in entries if e.get("result") != "running" or e.get("id") not in finished]
+    out = []
+    for e in reversed(entries[-60:]):
         result = e.get("result", "")
-        kind = "ok" if result == 0 else "muted" if any(w in str(result) for w in ("approv", "godk", "start", "stop")) else "bad"
+        kind = "ok" if result == 0 else "muted" if any(w in str(result) for w in ("approv", "godk", "start", "stop", "running")) else "bad"
         label = "ok" if result == 0 else f"exit {result}" if isinstance(result, int) else result
         out.append(f"<div class=card><div class=row><b>{esc(e.get('client', ''))} → {esc(e.get('device', ''))}</b>"
                    f"<span class={kind}>{esc(label)}</span></div><span class=muted>{esc(e.get('time', ''))}</span>"
@@ -481,7 +558,7 @@ def page(message="", extra="", tab="devices"):
     for i, r in pending().items():
         if not r["approved"]:
             out.append(f"<div class='card note'><b>{esc(r['client'])} wants to run on {esc(r['device'])}:</b>"
-                       f"<pre>{esc(r['command'])}</pre>" + button("approve", tab, "Approve once", id=i)
+                       f"<pre>{esc(r['command'])}</pre>" + escaped_note(r['command']) + button("approve", tab, "Approve once", id=i)
                        + button("reject", tab, "Reject", True, id=i) + "</div>")
     links = "".join(f"<a href='./?tab={k}'{' class=on' if k == tab else ''}>{v}</a>" for k, v in TABS)
     out.append(f"<nav>{links}</nav>{views[tab](cfg)}<p><a class=muted href='./?tab={tab}'>Refresh page</a></p></body></html>")
@@ -625,6 +702,8 @@ class Ui(Base):
         if not self.guard():
             return
         fields = {k: v[0] for k, v in parse_qs(self.body()).items()}
+        if not secrets.compare_digest(fields.pop("csrf", "").encode(), CSRF.encode()):
+            return self.show("The page was out of date, nothing was changed. Try again.")
         self.show(action(urlsplit(self.path).path.rsplit("/", 1)[-1], fields))
 
 
@@ -661,6 +740,6 @@ if __name__ == "__main__":
     os.umask(0o077)
     init()
     import_devices()
-    ui = ThreadingHTTPServer(("0.0.0.0", UI_PORT), Ui)
+    ui = Server(("0.0.0.0", UI_PORT), Ui)
     threading.Thread(target=ui.serve_forever, daemon=True).start()
-    ThreadingHTTPServer(("0.0.0.0", MCP_PORT), Mcp).serve_forever()
+    Server(("0.0.0.0", MCP_PORT), Mcp).serve_forever()

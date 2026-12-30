@@ -1,4 +1,4 @@
-# SSH Bridge 0.7 (prototype)
+# SSH Bridge 0.8 (prototype)
 
 An MCP server that gives AI clients SSH access to devices, with permissions per client and device.
 

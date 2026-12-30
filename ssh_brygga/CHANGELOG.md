@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.0 (2026-12-30)
+Security fixes after an independent review.
+- Fixed: a command with invalid characters could run without being logged. Such commands are now denied, and every command is logged before it runs.
+- Fixed: many denied calls could erase the log. Denials now have their own, rate-limited log, and more command history is kept.
+- The approval card reveals non-ASCII characters.
+- The web interface rejects forms without a valid CSRF token.
+- Limits on simultaneous connections and on idle connections.
+
 ## 0.7.0 (2026-12-30)
 - New: **Protected** devices. No free commands without approval and no setup mode.
 - Fixed: the log stored only the first 500 characters of a command. It now stores all of it.
