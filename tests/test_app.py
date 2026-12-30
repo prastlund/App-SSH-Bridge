@@ -58,7 +58,7 @@ assert shell()[0].startswith("Denied")
 app.action("override", {"client": "ai", "device": "*", "hours": "1"})
 assert shell("apt update") == ("exit: 0\nran\n", False)
 assert "full (no asking)" in app.call_tool("ai", "list_devices", {})[0]
-assert "Setup mode: ai has full access to all devices" in app.page()
+assert "Setup mode: ai has full access to all unprotected devices" in app.page()
 assert app.load()["clients"]["ai"]["perms"] == {}
 app.action("stopoverride", {"client": "ai", "device": "*"})
 assert shell()[0].startswith("Denied")
@@ -69,6 +69,39 @@ assert shell()[0].startswith("Denied")  # expired
 app.time.time = real
 assert app.action("override", {"client": "ai", "device": "nope", "hours": "1"}).startswith("Invalid")
 app.action("stopoverride", {"client": "ai", "device": "tv"})
+level(3)
+
+# protected devices
+level(4)
+app.action("override", {"client": "ai", "device": "*", "hours": "1"})
+edit = {"device": "tv", "host": app.load()["devices"]["tv"]["host"], "user": "v", "port": "22"}
+app.action("editdevice", {**edit, "protected": "on"})
+assert app.load()["clients"]["ai"]["perms"]["tv"] == 3
+assert shell("reboot")[0].startswith("Waiting")
+level(4)
+assert shell("halt")[0].startswith("Waiting")  # clamped even if 4 is posted
+assert app.action("override", {"client": "ai", "device": "tv", "hours": "1"}).startswith("Invalid")
+app.action("stopoverride", {"client": "ai", "device": "*"})
+app.action("editdevice", edit)
+
+# full command in the log, bounded output, timeout
+level(4)
+assert shell("true " + "#" * 900 + " TAIL")[1] is False
+assert " TAIL" in open(app.path("audit.jsonl")).read()
+def fake(body):
+    with open(f"{tmp}/bin/ssh", "w") as out:
+        out.write(f"#!/bin/sh\n{body}\n")
+dev = app.load()["devices"]["tv"]
+fake("head -c 5000000 /dev/zero")
+code, output = app.run_ssh("tv", dev, "x")
+assert code == 0 and output.endswith("[output truncated]") and len(output) < app.OUTPUT_LIMIT + 50
+fake("exec sleep 30")
+assert app.run_ssh("tv", dev, "x", timeout=1) == ("timeout", "")
+fake("echo ran")
+app.LOG_LIMIT = 10
+app.audit(client="ai", result="denied")
+assert os.path.exists(app.path("audit.jsonl.1"))
+app.LOG_LIMIT = 5_000_000
 level(3)
 
 for tab, _ in app.TABS:

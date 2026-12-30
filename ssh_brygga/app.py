@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """SSH Bridge: MCP server with permissions per client and device. Standard library only."""
-import hashlib, html, json, os, re, secrets, subprocess, tempfile, threading, time
+import hashlib, html, json, os, re, secrets, subprocess, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -10,6 +10,8 @@ MCP_PORT = int(os.environ.get("MCP_PORT", "8722"))
 UI_PORT = int(os.environ.get("UI_PORT", "8099"))
 LEVELS = ["none", "read", "control", "full (ask first)", "full (no asking)"]
 APPROVAL_TTL = 600  # seconds
+OUTPUT_LIMIT = 20_000  # bytes of command output that are kept
+LOG_LIMIT = 5_000_000  # bytes before the audit log is rotated (one old file is kept)
 TABS = (("devices", "Devices"), ("access", "Access"), ("log", "Log"), ("setup", "Setup"))
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}")
 HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}")
@@ -48,8 +50,12 @@ def digest(token):
 
 
 def audit(**entry):
-    with LOCK, open(path("audit.jsonl"), "a") as f:
-        f.write(json.dumps({"time": time.strftime("%F %T"), **entry}, ensure_ascii=False) + "\n")
+    with LOCK:
+        log = path("audit.jsonl")
+        if os.path.exists(log) and os.path.getsize(log) > LOG_LIMIT:
+            os.replace(log, log + ".1")
+        with open(log, "a") as f:
+            f.write(json.dumps({"time": time.strftime("%F %T"), **entry}, ensure_ascii=False) + "\n")
 
 
 def pending():
@@ -104,9 +110,12 @@ def effective(cfg, client, device):
     """(level, setup_mode). Setup mode overrides the saved level without changing it."""
     client_cfg = cfg["clients"].get(client, {})
     active = overrides(client_cfg)
+    level = client_cfg.get("perms", {}).get(device, 0)
+    if cfg["devices"].get(device, {}).get("protected"):
+        return min(level, 3), False  # never without approval
     if device in cfg["devices"] and (device in active or "*" in active):
         return 4, True
-    return client_cfg.get("perms", {}).get(device, 0), False
+    return level, False
 
 
 def commands(text):
@@ -164,14 +173,27 @@ def run_ssh(name, dev, command, timeout=60):
     if dev.get("legacy"):
         args += ["-o", "HostKeyAlgorithms=+ssh-rsa", "-o", "PubkeyAcceptedAlgorithms=+ssh-rsa"]
     args += ["-l", dev["user"], "--", dev["host"], command]
-    with tempfile.TemporaryFile() as out:
-        try:
-            code = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=out,
-                                  stderr=subprocess.STDOUT, timeout=timeout).returncode
-        except subprocess.TimeoutExpired:
-            code = "timeout"
-        out.seek(0)
-        return code, out.read(20000).decode(errors="replace")
+    kept, total = bytearray(), [0]
+    proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def drain():  # keep the start, throw the rest away
+        while chunk := proc.stdout.read1(65536):
+            total[0] += len(chunk)
+            kept.extend(chunk[:OUTPUT_LIMIT - len(kept)])
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    try:
+        code = proc.wait(timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        code = "timeout"
+    reader.join(5)
+    text = bytes(kept).decode(errors="replace")
+    if total[0] > OUTPUT_LIMIT:
+        text += "\n[output truncated]"
+    return code, text
 
 
 TOOLS = [
@@ -202,14 +224,14 @@ def call_tool(client, tool, args):
         command = str(args.get("command", "")) or None
     if command is None:
         audit(client=client, device=device, tool=tool, result="denied",
-              requested=str(args.get("name") or args.get("command") or "")[:500])
+              requested=str(args.get("name") or args.get("command") or ""))
         return "Denied: no permission, or the device/command does not exist.", True
     if tool == "run_shell" and level < 4:
         answer = approval(client, device, command)
         if answer:
             return answer, True
     code, output = run_ssh(device, dev, command, 600 if setup else 60)
-    audit(client=client, device=device, tool=tool, command=command[:500], result=code,
+    audit(client=client, device=device, tool=tool, command=command, result=code,
           **({"setup_mode": True} if setup else {}))
     return f"exit: {code}\n{output}", code != 0
 
@@ -270,7 +292,7 @@ class Mcp(Base):
         if method == "initialize":
             res["result"] = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                              "capabilities": {"tools": {}},
-                             "serverInfo": {"name": "ssh-bridge", "version": "0.6.0"}}
+                             "serverInfo": {"name": "ssh-bridge", "version": "0.7.0"}}
         elif method == "ping":
             res["result"] = {}
         elif method == "tools/list":
@@ -334,6 +356,8 @@ def devices_tab(cfg):
     for d, dev in cfg["devices"].items():
         trusted = os.path.exists(path("hosts", d))
         state = "<span class=ok>Host key trusted</span>" if trusted else "<span class=bad>Host key needed</span>"
+        if dev.get("protected"):
+            state += " · 🔒 Protected"
         body = f"<p class=muted>{esc(dev['user'])}@{esc(dev['host'])}:{dev['port']} · {state}</p>"
         if not trusted:
             body += button("scan", "devices", "Get host key", device=d)
@@ -353,6 +377,8 @@ def devices_tab(cfg):
             f"<label>SSH user<input name=user value='{esc(dev['user'])}' required></label>"
             f"<label>Port<input name=port type=number value={int(dev['port'])}></label>"
             f"<label><input type=checkbox name=legacy{' checked' if dev.get('legacy') else ''}>Legacy SSH (ssh-rsa)</label>"
+            f"<label><input type=checkbox name=protected{' checked' if dev.get('protected') else ''}>Protected</label>"
+            "<p class=muted>Protected: no free commands without approval, no setup mode. Use it for the Home Assistant host.</p>"
             "<p class=muted>A new address or port requires a new host key.</p><button>Save device</button>",
             device=d) + button("deldevice", "devices", "Remove device", True, device=d) + "</details>"
         out.append(f"<details{'' if trusted else ' open'}><summary>{esc(d)}</summary>{body}</details>")
@@ -362,7 +388,8 @@ def devices_tab(cfg):
         "<input name=host placeholder='IP or hostname' required autocapitalize=none>"
         "<input name=user placeholder='SSH user' required autocapitalize=none>"
         f"<label>Port<input name=port type=number value=22></label><label>Type<select name=preset>{opts}</select></label>"
-        "<label><input type=checkbox name=legacy>Legacy SSH (ssh-rsa)</label><button>Add device</button>") + "</details>")
+        "<label><input type=checkbox name=legacy>Legacy SSH (ssh-rsa)</label>"
+        "<label><input type=checkbox name=protected>Protected (e.g. the Home Assistant host)</label><button>Add device</button>") + "</details>")
     return "".join(out)
 
 
@@ -376,10 +403,11 @@ def access_tab(cfg):
         for d in cfg["devices"]:
             cur = cl["perms"].get(d, 0)
             choices = "".join(f"<option value={i}{' selected' if i == cur else ''}>{l}</option>"
-                              for i, l in enumerate(LEVELS))
+                              for i, l in enumerate(LEVELS)
+                              if i < 4 or not cfg["devices"][d].get("protected"))
             rows += f'<label class=row><span>{esc(d)}</span><select name="p_{esc(d)}">{choices}</select></label>'
-        targets = "<option value='*'>All devices, also new ones</option>" + "".join(
-            f"<option>{esc(d)}</option>" for d in cfg["devices"])
+        targets = "<option value='*'>All unprotected devices, also new ones</option>" + "".join(
+            f"<option>{esc(d)}</option>" for d, v in cfg["devices"].items() if not v.get("protected"))
         setup = "<details><summary>Setup mode (full access)</summary>" + form(
             "override?tab=access",
             "<p class=muted>Any command without approval, up to 10 minutes per command. Saved permissions return afterwards.</p>"
@@ -448,7 +476,7 @@ def page(message="", extra="", tab="devices"):
         for d, until in overrides(cl).items():
             when = "until you stop it" if not until else "until " + time.strftime("%d %b %H:%M", time.localtime(until))
             out.append(f"<div class='card warn'><b>Setup mode: {esc(c)} has full access to "
-                       f"{'all devices' if d == '*' else esc(d)}</b><p class=muted>{when}</p>"
+                       f"{'all unprotected devices' if d == '*' else esc(d)}</b><p class=muted>{when}</p>"
                        + button("stopoverride", tab, "Stop now", client=c, device=d) + "</div>")
     for i, r in pending().items():
         if not r["approved"]:
@@ -487,7 +515,7 @@ def action(name, f):
             drop_pending(client=c)
         elif name == "override" and c in clients:
             hours = f.get("hours", "")
-            if (d != "*" and d not in devices) or hours not in ("1", "8", "24", "0"):
+            if (d != "*" and (d not in devices or devices[d].get("protected"))) or hours not in ("1", "8", "24", "0"):
                 return "Invalid setup mode request."
             clients[c].setdefault("override", {})[d] = time.time() + int(hours) * 3600 if int(hours) else 0
             audit(client=c, device=d, tool="setup_mode", result="started" if hours == "0" else f"started for {hours} h")
@@ -523,7 +551,12 @@ def action(name, f):
                 for file in (path("hosts", d), path("hosts", d + ".pending")):
                     if os.path.exists(file):
                         os.remove(file)
-            devices[d].update(host=host, user=user, port=int(port), legacy="legacy" in f)
+            devices[d].update(host=host, user=user, port=int(port), legacy="legacy" in f, protected="protected" in f)
+            if "protected" in f:
+                for cl in clients.values():
+                    if cl["perms"].get(d) == 4:
+                        cl["perms"][d] = 3
+                    cl.get("override", {}).pop(d, None)
             drop_pending(device=d)
         elif name == "perms" and c in clients:
             clients[c]["perms"] = {n: int(f[f"p_{n}"]) for n in devices if f.get(f"p_{n}") in ("1", "2", "3", "4")}
@@ -534,7 +567,7 @@ def action(name, f):
                     and port.isdigit() and 0 < int(port) < 65536) or n in devices:
                 return "Invalid details or name already taken."
             read, control = PRESETS.get(f.get("preset"), PRESETS["other"])
-            devices[n] = {"host": host, "user": user, "port": int(port), "legacy": "legacy" in f,
+            devices[n] = {"host": host, "user": user, "port": int(port), "legacy": "legacy" in f, "protected": "protected" in f,
                           "read": read, "control": control}
             msg = "Device added. No client has access until you grant it."
         elif name == "cmds" and d in devices:
@@ -607,8 +640,9 @@ def import_devices():
         if name in load().get("imported", []):
             continue
         fields = {k: str(d[k]) for k in ("name", "host", "user", "port", "preset") if k in d}
-        if d.get("legacy"):
-            fields["legacy"] = "on"
+        for flag in ("legacy", "protected"):
+            if d.get(flag):
+                fields[flag] = "on"
         if str(action("adddevice", fields)).startswith("Device added"):
             with LOCK:
                 cfg = load()

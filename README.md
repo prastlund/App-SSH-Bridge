@@ -1,4 +1,4 @@
-# SSH Bridge 0.6 (prototype)
+# SSH Bridge 0.7 (prototype)
 
 An MCP server that gives AI clients SSH access to devices, with permissions per client and device.
 
@@ -23,6 +23,9 @@ To publish a new version, raise `version` in `ssh_brygga/config.yaml`.
 
 Named commands are fixed strings without arguments from the AI. "Read" is only as safe as what you put there.
 
+## Protected devices
+Tick **Protected** under *Edit or remove* for sensitive hosts, above all the Home Assistant host. No client can then run free commands without approval, and setup mode does not apply. An approved command and the named commands still run with the full rights of the SSH user.
+
 ## Connect
 - With a header: `http://<ha-ip>:8722/mcp` and `Authorization: Bearer <token>`
 - Without a header: `http://<ha-ip>:8722/c/<token>/mcp`
@@ -34,3 +37,5 @@ Named commands are fixed strings without arguments from the AI. "Read" is only a
 
 ## Tests
 `python3 tests/test_app.py`
+
+See [CHANGELOG](ssh_brygga/CHANGELOG.md).
