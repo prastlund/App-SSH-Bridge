@@ -151,6 +151,21 @@ assert extra_conn.recv(1) == b""  # closed at once
 for conn in idle + [extra_conn]:
     conn.close()
 
+# own key per device
+app.action("adddevice", {"name": "pc", "host": "192.0.2.7", "user": "u", "own_key": "on"})
+pc = lambda: app.load()["devices"]["pc"]
+assert os.path.exists(app.path("keys", "pc")) and app.key_file("pc", pc()) == app.path("keys", "pc")
+fake('printf "%s " "$@"')
+assert app.path("keys", "pc") in app.run_ssh("pc", pc(), "x")[1]
+assert "Own key" in app.page() and "Shared key" in app.page()
+app.action("editdevice", {"device": "pc", "host": "192.0.2.7", "user": "u", "port": "22"})
+assert not os.path.exists(app.path("keys", "pc")) and app.key_file("pc", pc()) == app.path("id_ed25519")
+app.action("editdevice", {"device": "pc", "host": "192.0.2.7", "user": "u", "port": "22", "own_key": "on"})
+assert os.path.exists(app.path("keys", "pc.pub"))
+app.action("deldevice", {"device": "pc"})
+assert not os.path.exists(app.path("keys", "pc"))
+fake("echo ran")
+
 for tab, _ in app.TABS:
     assert f"href='./?tab={tab}' class=on" in app.page(tab=tab)
     open(f"{os.environ.get('SHOTS', tmp)}/{tab}.html", "w").write(app.page(tab=tab))

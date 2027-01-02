@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.9.0 (2027-01-02)
+- New: optional own SSH key per device. Existing devices keep using the shared key.
+
 ## 0.8.0 (2026-12-30)
 Security fixes after an independent review.
 - Fixed: a command with invalid characters could run without being logged. Such commands are now denied, and every command is logged before it runs.

@@ -1,4 +1,4 @@
-# SSH Bridge 0.8 (prototype)
+# SSH Bridge 0.9 (prototype)
 
 An MCP server that gives AI clients SSH access to devices, with permissions per client and device.
 
@@ -25,6 +25,9 @@ Named commands are fixed strings without arguments from the AI. "Read" is only a
 
 ## Protected devices
 Tick **Protected** under *Edit or remove* for sensitive hosts, above all the Home Assistant host. No client can then run free commands without approval, and setup mode does not apply. An approved command and the named commands still run with the full rights of the SSH user.
+
+## Keys
+By default all devices accept the same bridge key. Devices only hold the public half, so one device cannot use it to reach another. Tick **Own SSH key** to give a device its own pair, which can be replaced without touching the others. All private keys are stored together in the app, so this does not protect against a compromised bridge.
 
 ## Connect
 - With a header: `http://<ha-ip>:8722/mcp` and `Authorization: Bearer <token>`

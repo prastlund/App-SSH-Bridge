@@ -36,6 +36,32 @@ def path(*p):
     return os.path.join(DATA, *p)
 
 
+def key_file(name, dev):
+    """The private key used for a device: its own, or the shared bridge key."""
+    return path("keys", name) if dev.get("own_key") else path("id_ed25519")
+
+
+def public_key(name, dev):
+    with open(key_file(name, dev) + ".pub") as f:
+        return f.read().strip()
+
+
+def make_key(file, comment):
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", file], check=True)
+
+
+def set_own_key(name, wanted):
+    """Creates the device's key, or removes it so that a later one is new."""
+    file = path("keys", name)
+    if wanted and not os.path.exists(file):
+        os.makedirs(path("keys"), exist_ok=True)
+        make_key(file, "ssh-bridge-" + name)
+    if not wanted:
+        for old in (file, file + ".pub"):
+            if os.path.exists(old):
+                os.remove(old)
+
+
 def load():
     try:
         with open(path("config.json")) as f:
@@ -171,8 +197,7 @@ def allowed(dev, level):
 
 def install_key(name, dev, password):
     """Adds the bridge public key using a one-time password. The password is never stored or logged."""
-    with open(path("id_ed25519.pub")) as f:
-        key = f.read().strip()
+    key = public_key(name, dev)
     remote = (f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && {{ grep -qF '{key}' ~/.ssh/authorized_keys 2>/dev/null"
               f" || printf '\\n%s\\n' '{key}' >> ~/.ssh/authorized_keys; }} && chmod 600 ~/.ssh/authorized_keys")
     args = ["ssh", "-F", "/dev/null", "-p", str(dev["port"]), "-o", "ConnectTimeout=10",
@@ -199,7 +224,7 @@ def install_key(name, dev, password):
 
 
 def run_ssh(name, dev, command, timeout=60):
-    args = ["ssh", "-F", "/dev/null", "-i", path("id_ed25519"), "-p", str(dev["port"]),
+    args = ["ssh", "-F", "/dev/null", "-i", key_file(name, dev), "-p", str(dev["port"]),
             "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + path("hosts", name)]
     if dev.get("legacy"):
@@ -355,7 +380,7 @@ class Mcp(Base):
         if method == "initialize":
             res["result"] = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                              "capabilities": {"tools": {}},
-                             "serverInfo": {"name": "ssh-bridge", "version": "0.8.0"}}
+                             "serverInfo": {"name": "ssh-bridge", "version": "0.9.0"}}
         elif method == "ping":
             res["result"] = {}
         elif method == "tools/list":
@@ -429,6 +454,7 @@ def devices_tab(cfg):
         state = "<span class=ok>Host key trusted</span>" if trusted else "<span class=bad>Host key needed</span>"
         if dev.get("protected"):
             state += " · 🔒 Protected"
+        state += " · Own key" if dev.get("own_key") else " · Shared key"
         body = f"<p class=muted>{esc(dev['user'])}@{esc(dev['host'])}:{dev['port']} · {state}</p>"
         if not trusted:
             body += button("scan", "devices", "Get host key", device=d)
@@ -437,6 +463,8 @@ def devices_tab(cfg):
                 "installkey?tab=devices", "<p class=muted>The password is used once and not stored. Linux only, not Windows.</p>"
                 "<input type=password name=password placeholder='SSH password of the device' required autocomplete=off>"
                 "<button>Install key</button>", device=d) + "</details>"
+        body += ("<details><summary>Public key for this device</summary>"
+                 f"<textarea readonly rows=4 onclick='this.select()'>{esc(public_key(d, dev))}</textarea></details>")
         body += "<details><summary>Commands</summary>" + form(
             "cmds?tab=devices", "<p class=muted>One per line: name = command</p>"
             f"<label>Read<textarea name=read rows=4>{esc(dev['read'])}</textarea></label>"
@@ -450,6 +478,9 @@ def devices_tab(cfg):
             f"<label><input type=checkbox name=legacy{' checked' if dev.get('legacy') else ''}>Legacy SSH (ssh-rsa)</label>"
             f"<label><input type=checkbox name=protected{' checked' if dev.get('protected') else ''}>Protected</label>"
             "<p class=muted>Protected: no free commands without approval, no setup mode. Use it for the Home Assistant host.</p>"
+            f"<label><input type=checkbox name=own_key{' checked' if dev.get('own_key') else ''}>Own SSH key</label>"
+            "<p class=muted>After changing this, install the key on the device again and remove the old one there. "
+            "Unticking deletes the device's own key.</p>"
             "<p class=muted>A new address or port requires a new host key.</p><button>Save device</button>",
             device=d) + button("deldevice", "devices", "Remove device", True, device=d) + "</details>"
         out.append(f"<details{'' if trusted else ' open'}><summary>{esc(d)}</summary>{body}</details>")
@@ -460,7 +491,8 @@ def devices_tab(cfg):
         "<input name=user placeholder='SSH user' required autocapitalize=none>"
         f"<label>Port<input name=port type=number value=22></label><label>Type<select name=preset>{opts}</select></label>"
         "<label><input type=checkbox name=legacy>Legacy SSH (ssh-rsa)</label>"
-        "<label><input type=checkbox name=protected>Protected (e.g. the Home Assistant host)</label><button>Add device</button>") + "</details>")
+        "<label><input type=checkbox name=protected>Protected (e.g. the Home Assistant host)</label>"
+        "<label><input type=checkbox name=own_key>Own SSH key</label><button>Add device</button>") + "</details>")
     return "".join(out)
 
 
@@ -529,7 +561,7 @@ def log_tab(cfg):
 def setup_tab(cfg):
     with open(path("id_ed25519.pub")) as f:
         pub = f.read().strip()
-    return ("<div class=card><h2>Public SSH key</h2><p class=muted>Add it to every device. Tap the box to select all.</p>"
+    return ("<div class=card><h2>Shared SSH key</h2><p class=muted>For devices without their own key (see each device). Tap the box to select all.</p>"
             f"<textarea readonly rows=4 onclick='this.select()'>{esc(pub)}</textarea></div>"
             f"<div class=card><h2>Connect an AI client</h2><p class=muted>Add a client under Access, then use:</p>"
             f"<pre>http://&lt;home-assistant-ip&gt;:{MCP_PORT}/c/&lt;token&gt;/mcp</pre>"
@@ -628,7 +660,9 @@ def action(name, f):
                 for file in (path("hosts", d), path("hosts", d + ".pending")):
                     if os.path.exists(file):
                         os.remove(file)
-            devices[d].update(host=host, user=user, port=int(port), legacy="legacy" in f, protected="protected" in f)
+            devices[d].update(host=host, user=user, port=int(port), legacy="legacy" in f, protected="protected" in f,
+                              own_key="own_key" in f)
+            set_own_key(d, "own_key" in f)
             if "protected" in f:
                 for cl in clients.values():
                     if cl["perms"].get(d) == 4:
@@ -645,12 +679,15 @@ def action(name, f):
                 return "Invalid details or name already taken."
             read, control = PRESETS.get(f.get("preset"), PRESETS["other"])
             devices[n] = {"host": host, "user": user, "port": int(port), "legacy": "legacy" in f, "protected": "protected" in f,
-                          "read": read, "control": control}
+                          "own_key": "own_key" in f, "read": read, "control": control}
+            set_own_key(n, False)  # never reuse a key left from an earlier device
+            set_own_key(n, "own_key" in f)
             msg = "Device added. No client has access until you grant it."
         elif name == "cmds" and d in devices:
             devices[d].update(read=f.get("read", ""), control=f.get("control", ""))
         elif name == "deldevice" and d in devices:
             del devices[d]
+            set_own_key(d, False)
             drop_pending(device=d)
             for cl in clients.values():
                 cl["perms"].pop(d, None)
@@ -719,7 +756,7 @@ def import_devices():
         if name in load().get("imported", []):
             continue
         fields = {k: str(d[k]) for k in ("name", "host", "user", "port", "preset") if k in d}
-        for flag in ("legacy", "protected"):
+        for flag in ("legacy", "protected", "own_key"):
             if d.get(flag):
                 fields[flag] = "on"
         if str(action("adddevice", fields)).startswith("Device added"):
@@ -732,8 +769,7 @@ def import_devices():
 def init():
     os.makedirs(path("hosts"), exist_ok=True)
     if not os.path.exists(path("id_ed25519")):
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "ssh-brygga",
-                        "-f", path("id_ed25519")], check=True)
+        make_key(path("id_ed25519"), "ssh-brygga")
 
 
 if __name__ == "__main__":
